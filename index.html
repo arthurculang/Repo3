@@ -147,6 +147,21 @@
     margin-top: 4px; font-size: 10px; letter-spacing: 0.02em;
     color: var(--ink-dim); line-height: 1.35;
   }
+  /* v1.32.84: colorway caption + "Next colorway" under the Natural coloration toggle */
+  .colorway-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; min-height: 22px; }
+  .colorway-name {
+    flex: 1; min-width: 0; font-size: 11px; line-height: 1.3;
+    color: var(--accent); font-style: italic;
+  }
+  .colorway-btn {
+    flex: none; background: var(--panel-2); color: var(--ink);
+    border: 1px solid var(--border); border-radius: 6px;
+    font: inherit; font-size: 10px; letter-spacing: 0.02em;
+    padding: 4px 8px; cursor: pointer; white-space: nowrap;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .colorway-btn:hover:not(:disabled) { border-color: var(--accent); }
+  .colorway-btn:disabled { opacity: 0.45; cursor: default; }
   .section-header {
     margin: 18px 0 6px; padding-top: 14px;
     border-top: 1px solid var(--border);
@@ -643,8 +658,17 @@
       <section class="ctrl-card">
         <div class="section-header">Skin</div>
         <div class="ctrl">
-          <label class="checkbox-label"><input type="checkbox" id="colorize"> Colorize (visualization)</label>
-          <div class="ctrl-note">Tints the mesh by morphology part type with smooth gradients between regions. Visualization only; doesn't affect STL export.</div>
+          <label class="checkbox-label"><input type="checkbox" id="naturalColor" checked> Natural coloration</label>
+          <div class="colorway-row">
+            <span class="colorway-name" id="naturalColorName"></span>
+            <button class="colorway-btn" id="colorwayNext" type="button" title="Try this creature in its next colorway">Next colorway</button>
+          </div>
+          <div class="ctrl-note">Paints each creature in patterns borrowed from living things — a different pattern language per creature type, a colorway chosen by the seed. On-screen only: the STL is unchanged. Uncheck to see the print metal.</div>
+        </div>
+
+        <div class="ctrl">
+          <label class="checkbox-label"><input type="checkbox" id="colorize"> Color by part type</label>
+          <div class="ctrl-note">Flat tint by morphology part (overrides Natural coloration while checked). Visualization only; doesn't affect STL export.</div>
         </div>
 
         <div class="ctrl">
@@ -1045,7 +1069,7 @@
     <div id="panelFooter">
       <!-- Hardcoded version is rendered immediately on page load — must match VERSION const in the module script. -->
       <span>
-        <span id="version">v1.32.83</span>
+        <span id="version">v1.32.84</span>
         <button id="versionLogLink" type="button" title="Show version log">log</button>
       </span>
       <span id="costReadout" title="Estimated mass and print cost for the selected material">—</span>
@@ -1112,7 +1136,7 @@ import { STLExporter } from 'three/addons/exporters/STLExporter.js';
 // Keep this in sync with the hardcoded version string in #version
 // in the panel-footer markup below — the HTML uses it before the ES
 // module finishes loading so the footer never shows a stale value.
-const VERSION = "v1.32.83";
+const VERSION = "v1.32.84";
 document.getElementById('version').textContent = VERSION;
 
 // ---------- State ----------
@@ -1163,6 +1187,7 @@ const DEFAULTS = {
   // 'coralline'.
   creatureType: 'coralline',  // v1.32.77 — was 'acantharian'
   colorize: false,    // v1.32.76 — colorize off by default; users can opt in via the Colorize checkbox
+  naturalColor: true, // v1.32.84 — per-creature living coloration on screen. View-only; not in the config codec; remembered per browser.
   displayDetail: 'balanced',  // v1.32.83 — on-screen triangle budget (fast | balanced | fine | print). View-only; not in the config codec.
   // Acantharian-specific controls (chunk 2B, v1.30.1):
   acanSpines: 36,        // 6..48   how many spines radiate from the parent core.
@@ -2171,6 +2196,1185 @@ function colorizeMesh(mesh, branches) {
   geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
 }
 
+// ---------- Natural coloration (v1.32.84) ----------
+// View-only, on by default. Paints the on-screen mesh with a colour
+// scheme borrowed from living things — a different pattern grammar for
+// each creature type, a few named colourways per type (picked by seed),
+// and seed-driven variation inside each. Nothing here touches the STL:
+// the print mesh, the field and the generators' geometry are unchanged;
+// generators only carry an extra `colorType` part tag per capsule.
+//
+// How a vertex gets its colour:
+//   1. buildContext() works out, per capsule of the structure, which
+//      LIMB it belongs to (a run of end-to-end capsules of one part),
+//      the arclength along that limb, and a twist-free frame around its
+//      axis.
+//   2. paint() finds each vertex's nearest capsule by surface distance
+//      (the capsules are splatted onto the mesh's vertices — see
+//      nearestCapsules) and derives the features a pattern needs: part
+//      type, position along / around the limb, growth coordinate from
+//      root to tip, limb thickness, which side faces out of the
+//      sculpture, height, and a mesh-derived relief signal (bump crest
+//      vs. pit).
+//   3. The creature's shade function turns those features into a colour
+//      (stripes, bands, spots, nets, eye-rings…), blended across joints
+//      where two different limbs meet.
+// Everything the painter needs lives inside paintModule(), so the very
+// same source runs on the page and — via toString() — in the paint
+// worker, where full-resolution meshes are coloured off the main thread.
+function paintModule(makeNoise3D) {
+  const PART_NAMES = [
+    'default',
+    // Acantharian
+    'parentCore', 'parentSpine', 'childCore', 'childSpine', 'flowerStem', 'flowerPetal',
+    // Coralline
+    'tendril', 'bellCalyx', 'bellPetal', 'curl', 'polyp', 'mushroomStalk', 'mushroomCap', 'mushroomGill',
+    // Foraminiferan
+    'shell', 'whorl', 'fuzz', 'filament', 'spine',
+    // Radiolarian
+    'root', 'limb', 'link', 'accent',
+  ];
+  const PP = {};
+  PART_NAMES.forEach((n, i) => { PP[n] = i; });
+
+  // sRGB → linear. Schemes work in display (sRGB) space, where mixing two
+  // colours looks the way it reads on a palette; three.js wants linear
+  // vertex colours.
+  const SRGB_LUT = (() => {
+    const t = new Float32Array(1026);
+    for (let i = 0; i < 1026; i++) {
+      const c = Math.min(1, i / 1024);
+      t[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    }
+    return t;
+  })();
+
+  // --- small colour / pattern helpers (all allocation-free) ---
+  function pcHex(h) { return [((h >> 16) & 255) / 255, ((h >> 8) & 255) / 255, (h & 255) / 255]; }
+  // Evenly spaced multi-stop ramp.
+  function pcRamp(...hexes) {
+    const a = new Float32Array(hexes.length * 3);
+    hexes.forEach((h, i) => { const c = pcHex(h); a[i * 3] = c[0]; a[i * 3 + 1] = c[1]; a[i * 3 + 2] = c[2]; });
+    return a;
+  }
+  function pSat(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+  function pStep(a, b, x) { let t = (x - a) / (b - a); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); }
+  function pFract(x) { return x - Math.floor(x); }
+  // 1 where |x| < w, falling to 0 over a soft edge e.
+  function pBand(x, w, e) { if (x < 0) x = -x; return 1 - pStep(w, w + e, x); }
+  function pSet(F, c) { F.cr = c[0]; F.cg = c[1]; F.cb = c[2]; }
+  function pMix(F, c, a) {
+    if (a <= 0) return;
+    if (a > 1) a = 1;
+    F.cr += (c[0] - F.cr) * a; F.cg += (c[1] - F.cg) * a; F.cb += (c[2] - F.cb) * a;
+  }
+  function pRamp(F, R, t) {
+    const n = R.length / 3;
+    t = t <= 0 ? 0 : t >= 1 ? 1 : t;
+    const f = t * (n - 1);
+    let i = f | 0;
+    if (i > n - 2) i = n - 2;
+    const k = f - i, o = i * 3;
+    F.cr = R[o] + (R[o + 3] - R[o]) * k;
+    F.cg = R[o + 1] + (R[o + 4] - R[o + 1]) * k;
+    F.cb = R[o + 2] + (R[o + 5] - R[o + 2]) * k;
+  }
+  function pRampMix(F, R, t, a) {
+    if (a <= 0) return;
+    if (a > 1) a = 1;
+    const n = R.length / 3;
+    t = t <= 0 ? 0 : t >= 1 ? 1 : t;
+    const f = t * (n - 1);
+    let i = f | 0;
+    if (i > n - 2) i = n - 2;
+    const k = f - i, o = i * 3;
+    F.cr += (R[o] + (R[o + 3] - R[o]) * k - F.cr) * a;
+    F.cg += (R[o + 1] + (R[o + 4] - R[o + 1]) * k - F.cg) * a;
+    F.cb += (R[o + 2] + (R[o + 5] - R[o + 2]) * k - F.cb) * a;
+  }
+  function pMul(F, k) { F.cr *= k; F.cg *= k; F.cb *= k; }
+  // Rotate hue by `turns` (fraction of the colour wheel) about the grey axis.
+  function pHue(F, turns) {
+    const a = turns * 6.283185307179586;
+    const c = Math.cos(a), s = Math.sin(a);
+    const k = (1 - c) / 3, q = s * 0.5773502691896258;
+    const r = F.cr, g = F.cg, b = F.cb;
+    F.cr = r * (c + k) + g * (k - q) + b * (k + q);
+    F.cg = r * (k + q) + g * (c + k) + b * (k - q);
+    F.cb = r * (k - q) + g * (k + q) + b * (c + k);
+  }
+  // Push saturation: k > 1 more vivid, k < 1 greyer.
+  function pVivid(F, k) {
+    const l = F.cr * 0.3 + F.cg * 0.59 + F.cb * 0.11;
+    F.cr = l + (F.cr - l) * k; F.cg = l + (F.cg - l) * k; F.cb = l + (F.cb - l) * k;
+  }
+  function pHash01(n) {
+    let h = Math.imul(n | 0, 0x9e3779b1);
+    h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d);
+    h = Math.imul(h ^ (h >>> 12), 0x297a2d39);
+    return ((h ^ (h >>> 15)) >>> 0) / 4294967296;
+  }
+
+  // Cellular (Worley) noise: distance to the nearest and second-nearest
+  // feature point plus a per-cell random id — the basis of every spot,
+  // wart, ocellus and reticulated net below. Returns a shared object.
+  function makeWorley3(seed) {
+    const sd = seed | 0;
+    const o = { f1: 0, f2: 0, id: 0 };
+    // `needF2` false: only the nearest point matters (spots), which lets
+    // most of the 27 neighbouring cells be skipped outright.
+    return function worley(x, y, z, needF2) {
+      const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
+      const fx = x - ix, fy = y - iy, fz = z - iz;
+      let f1 = 1e9, f2 = 1e9, id = 0;
+      for (let oz = 0; oz < 3; oz++) {
+        // centre slab first, so the bound is tight before the others
+        const dz = oz === 0 ? 0 : oz === 1 ? -1 : 1;
+        const gz = dz === 0 ? 0 : dz < 0 ? fz : 1 - fz;
+        const gz2 = gz * gz;
+        if (gz2 >= (needF2 ? f2 : f1)) continue;
+        const cz = iz + dz, hz = Math.imul(cz, 0x9e3779b1) ^ sd;
+        for (let oy = 0; oy < 3; oy++) {
+          const dy = oy === 0 ? 0 : oy === 1 ? -1 : 1;
+          const gy = dy === 0 ? 0 : dy < 0 ? fy : 1 - fy;
+          const gyz2 = gz2 + gy * gy;
+          if (gyz2 >= (needF2 ? f2 : f1)) continue;
+          const cy = iy + dy, hy = Math.imul(cy, 0x165667b1) ^ hz;
+          for (let ox = 0; ox < 3; ox++) {
+            const dx = ox === 0 ? 0 : ox === 1 ? -1 : 1;
+            const gx = dx === 0 ? 0 : dx < 0 ? fx : 1 - fx;
+            if (gyz2 + gx * gx >= (needF2 ? f2 : f1)) continue;
+            const cx = ix + dx;
+            let h = Math.imul(cx, 0x27d4eb2d) ^ hy;
+            h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d);
+            h = Math.imul(h ^ (h >>> 12), 0x297a2d39);
+            h ^= h >>> 15;
+            const ex = cx + (h & 1023) * 0.0009765625 - x;
+            const ey = cy + ((h >>> 10) & 1023) * 0.0009765625 - y;
+            const ez = cz + ((h >>> 20) & 1023) * 0.0009765625 - z;
+            const d = ex * ex + ey * ey + ez * ez;
+            if (d < f1) { f2 = f1; f1 = d; id = h; } else if (d < f2) f2 = d;
+          }
+        }
+      }
+      o.f1 = Math.sqrt(f1); o.f2 = Math.sqrt(f2);
+      o.id = (Math.imul(id, 0x9e3779b1) >>> 0) / 4294967296;
+      return o;
+    };
+  }
+
+  // Prepare a structure for painting. `flat` holds the capsules, STRIDE
+  // floats each (start xyz, end xyz, r0, r1, depth, part id, tangent
+  // xyz) — packed by flattenPaintList() on the page; `meta` carries the
+  // creature type, seed and options. Cheap (a few ms for 30k capsules):
+  // limbs, arclengths and frames only — the spatial search is organised
+  // around the mesh's vertices at paint time (see nearestCapsules).
+  const STRIDE = 13;
+  function buildContext(flat, N, meta) {
+    const creature = meta.creature || 'radiolarian';
+    const S = STRIDE;
+
+    const sx = new Float32Array(N), sy = new Float32Array(N), sz = new Float32Array(N);
+    const dx = new Float32Array(N), dy = new Float32Array(N), dz = new Float32Array(N);
+    const invL2 = new Float32Array(N), len = new Float32Array(N);
+    const r0 = new Float32Array(N), dr = new Float32Array(N);
+    const ax = new Float32Array(N), ay = new Float32Array(N), az = new Float32Array(N);
+    const e1x = new Float32Array(N), e1y = new Float32Array(N), e1z = new Float32Array(N);
+    const part = new Uint8Array(N), depth = new Float32Array(N);
+    const limb = new Int32Array(N), s0 = new Float32Array(N);
+    const limbLen = [], limbBaseR = [], limbTipR = [], limbSegs = [];
+    const segK = new Float32Array(N);
+
+    let bx0 = Infinity, by0 = Infinity, bz0 = Infinity, bx1 = -Infinity, by1 = -Infinity, bz1 = -Infinity;
+    let maxRad = 1e-6, treeDepth = 0;
+    for (let i = 0; i < N; i++) {
+      const o = i * S;
+      const r = Math.max(flat[o + 6], flat[o + 7]);
+      if (r > maxRad) maxRad = r;
+      bx0 = Math.min(bx0, flat[o] - r, flat[o + 3] - r); bx1 = Math.max(bx1, flat[o] + r, flat[o + 3] + r);
+      by0 = Math.min(by0, flat[o + 1] - r, flat[o + 4] - r); by1 = Math.max(by1, flat[o + 1] + r, flat[o + 4] + r);
+      bz0 = Math.min(bz0, flat[o + 2] - r, flat[o + 5] - r); bz1 = Math.max(bz1, flat[o + 2] + r, flat[o + 5] + r);
+    }
+    if (N === 0) { bx0 = by0 = bz0 = -1; bx1 = by1 = bz1 = 1; }
+    const maxDim = Math.max(bx1 - bx0, by1 - by0, bz1 - bz0, 1);
+    const joinEps = (maxDim * 1e-4) * (maxDim * 1e-4);
+
+    // Limbs, arclength and frames. A limb is a run of end-to-end
+    // capsules of one part at one depth.
+    let havePrev = false, prevPart = -1, prevDepth = 0, pex = 0, pey = 0, pez = 0;
+    let run = 0, nLimb = 0;
+    let pe1x = 1, pe1y = 0, pe1z = 0;
+    for (let i = 0; i < N; i++) {
+      const o = i * S;
+      const x0 = flat[o], y0 = flat[o + 1], z0 = flat[o + 2];
+      const ddx = flat[o + 3] - x0, ddy = flat[o + 4] - y0, ddz = flat[o + 5] - z0;
+      const l2 = ddx * ddx + ddy * ddy + ddz * ddz;
+      const L = Math.sqrt(l2);
+      // Sphere-like capsules (cores, caps, calyces) are a point plus a
+      // 0.01 mm nudge: treat them as points and take the axis from the
+      // generator's tangent.
+      const isPoint = L < 0.05;
+      sx[i] = x0; sy[i] = y0; sz[i] = z0;
+      dx[i] = isPoint ? 0 : ddx; dy[i] = isPoint ? 0 : ddy; dz[i] = isPoint ? 0 : ddz;
+      invL2[i] = isPoint ? 0 : 1 / l2;
+      len[i] = isPoint ? 0 : L;
+      r0[i] = flat[o + 6]; dr[i] = flat[o + 7] - flat[o + 6];
+      const pid = flat[o + 9] | 0;
+      part[i] = pid;
+      depth[i] = flat[o + 8];
+      if ((pid === PP.tendril || pid === PP.root || pid === PP.limb) && depth[i] + 1 > treeDepth) treeDepth = depth[i] + 1;
+
+      let axx, axy, axz;
+      if (!isPoint) { axx = ddx / L; axy = ddy / L; axz = ddz / L; }
+      else {
+        const tx = flat[o + 10], ty = flat[o + 11], tz = flat[o + 12];
+        const tl = Math.sqrt(tx * tx + ty * ty + tz * tz);
+        if (tl > 1e-6) { axx = tx / tl; axy = ty / tl; axz = tz / tl; } else { axx = 0; axy = 1; axz = 0; }
+      }
+      ax[i] = axx; ay[i] = axy; az[i] = axz;
+
+      const cont = havePrev && prevPart === pid && prevDepth === depth[i] && !isPoint &&
+        ((pex - x0) * (pex - x0) + (pey - y0) * (pey - y0) + (pez - z0) * (pez - z0)) < joinEps;
+      if (!cont) {
+        if (nLimb > 0) limbLen[nLimb - 1] = run;
+        nLimb++; run = 0;
+        limbBaseR.push(r0[i]);
+        limbTipR.push(r0[i]);
+        limbSegs.push(0);
+        // Fresh frame: any unit vector perpendicular to the axis.
+        if (Math.abs(axy) < 0.9) { pe1x = -axz; pe1y = 0; pe1z = axx; }   // axis × Y (up to sign)
+        else { pe1x = 0; pe1y = axz; pe1z = -axy; }                        // axis × X
+      }
+      // Carry the frame along the limb: project the previous reference
+      // onto this segment's normal plane (no sudden twist at small bends).
+      {
+        const d = pe1x * axx + pe1y * axy + pe1z * axz;
+        let fx = pe1x - d * axx, fy = pe1y - d * axy, fz = pe1z - d * axz;
+        let fl = Math.sqrt(fx * fx + fy * fy + fz * fz);
+        if (fl < 1e-6) {
+          if (Math.abs(axy) < 0.9) { fx = -axz; fy = 0; fz = axx; } else { fx = 0; fy = axz; fz = -axy; }
+          fl = Math.sqrt(fx * fx + fy * fy + fz * fz);
+        }
+        pe1x = fx / fl; pe1y = fy / fl; pe1z = fz / fl;
+      }
+      e1x[i] = pe1x; e1y[i] = pe1y; e1z[i] = pe1z;
+      limb[i] = nLimb - 1;
+      segK[i] = limbSegs[nLimb - 1]++;
+      limbTipR[nLimb - 1] = r0[i] + dr[i];
+      s0[i] = run;
+      run += len[i];
+      havePrev = !isPoint; prevPart = pid; prevDepth = depth[i];
+      pex = flat[o + 3]; pey = flat[o + 4]; pez = flat[o + 5];
+    }
+    if (nLimb > 0) limbLen[nLimb - 1] = run;
+    const limbLenA = Float32Array.from(limbLen);
+    const limbBaseRA = Float32Array.from(limbBaseR);
+    const limbTipRA = Float32Array.from(limbTipR);
+    const limbSegsA = Float32Array.from(limbSegs);
+    const limbA = new Float32Array(nLimb), limbB = new Float32Array(nLimb);
+    const seed = meta.seed >>> 0;
+    const seedMix = seed ^ 0x51ed270b;
+    for (let l = 0; l < nLimb; l++) {
+      limbA[l] = pHash01(l * 2 + 1 + seedMix);
+      limbB[l] = pHash01(l * 2 + 2 + (seedMix ^ 0x68bc21eb));
+    }
+
+    const scheme = SCHEMES[creature] || SCHEMES.radiolarian;
+    return {
+      creature, scheme, seed, chambers: creature === 'foraminiferan' ? Math.max(0, meta.chambers | 0) : 0,
+      N, sx, sy, sz, dx, dy, dz, invL2, len, r0, dr, ax, ay, az, e1x, e1y, e1z,
+      part, depth, limb, s0, segK, limbLen: limbLenA, limbBaseR: limbBaseRA, limbTipR: limbTipRA, limbSegs: limbSegsA, limbA, limbB,
+      bx0, by0, bz0, bx1, by1, bz1,
+      cx: (bx0 + bx1) / 2, cy: (by0 + by1) / 2, cz: (bz0 + bz1) / 2,
+      minY: by0, spanY: Math.max(1e-6, by1 - by0),
+      halfDim: maxDim / 2, maxDim, maxRad,
+      treeDepth: Math.max(1, treeDepth),
+      U: maxDim / 150,
+      n3: makeNoise3D(seed ^ 0x7c0101e5),
+      n3b: makeNoise3D(seed ^ 0x1b873593),
+      wor: makeWorley3(seed ^ 0x3c6ef372),
+    };
+  }
+
+  // Nearest capsule for every vertex, found by SPLATTING: the vertices
+  // are bucketed in a grid once, then each capsule visits the buckets
+  // within reach and offers itself to the vertices there. Cost follows
+  // the number of (vertex, nearby capsule) pairs, with nothing to build
+  // per structure — which is what keeps a 12k-vertex drag preview and a
+  // 400k-vertex display mesh both cheap. The vertices are worked on as
+  // bucket-ordered copies, so a bucket's vertices are one contiguous
+  // run of memory (the pair test is the hot loop: this is 5× on it).
+  // Tracks, per vertex, the nearest capsule by distance to its surface
+  // (D1/I1/T1) and the nearest capsule of a DIFFERENT limb (D2/I2/T2,
+  // for cross-fading joints). `sel` restricts the pass to a subset of
+  // vertices; `hMin` is the smallest useful bucket (a couple of mesh
+  // edges: finer than that only adds empty buckets to walk).
+  function splatCapsules(pos, C, margin, hMin, N1, sel) {
+    const { sx, sy, sz, dx, dy, dz, invL2, r0, dr, limb, N } = C;
+    const count = sel ? sel.length : (pos.length / 3) | 0;
+    if (count === 0 || N === 0) return;
+    const gx0 = C.bx0 - margin, gy0 = C.by0 - margin, gz0 = C.bz0 - margin;
+    const ex = C.bx1 - C.bx0 + 2 * margin, ey = C.by1 - C.by0 + 2 * margin, ez = C.bz1 - C.bz0 + 2 * margin;
+    // Bucket size ~ the reach; coarsened so the grid stays a few million cells.
+    let h = Math.max(hMin, margin * 0.75);
+    h = Math.max(h, Math.cbrt(ex * ey * ez / 4e6));
+    const inv = 1 / h;
+    const GX = Math.max(1, Math.ceil(ex * inv)), GY = Math.max(1, Math.ceil(ey * inv)), GZ = Math.max(1, Math.ceil(ez * inv));
+    const start = new Int32Array(GX * GY * GZ + 1);
+    const cellOf = new Int32Array(count);
+    for (let n = 0; n < count; n++) {
+      const o = (sel ? sel[n] : n) * 3;
+      let cx = Math.floor((pos[o] - gx0) * inv), cy = Math.floor((pos[o + 1] - gy0) * inv), cz = Math.floor((pos[o + 2] - gz0) * inv);
+      if (cx < 0) cx = 0; else if (cx >= GX) cx = GX - 1;
+      if (cy < 0) cy = 0; else if (cy >= GY) cy = GY - 1;
+      if (cz < 0) cz = 0; else if (cz >= GZ) cz = GZ - 1;
+      const c = cx + GX * (cy + GY * cz);
+      cellOf[n] = c;
+      start[c + 1]++;
+    }
+    for (let c = 0; c < start.length - 1; c++) start[c + 1] += start[c];
+    // Bucket-ordered working copies.
+    const order = new Int32Array(count);
+    const qx = new Float32Array(count), qy = new Float32Array(count), qz = new Float32Array(count);
+    const bD1 = new Float32Array(count), bD2 = new Float32Array(count);
+    const bT1 = new Float32Array(count), bT2 = new Float32Array(count);
+    const bI1 = new Int32Array(count), bI2 = new Int32Array(count), bL1 = new Int32Array(count);
+    {
+      const fill = start.slice(0, start.length - 1);
+      for (let n = 0; n < count; n++) {
+        const v = sel ? sel[n] : n, k = fill[cellOf[n]]++, o = v * 3;
+        order[k] = v;
+        qx[k] = pos[o]; qy[k] = pos[o + 1]; qz[k] = pos[o + 2];
+        bD1[k] = N1.D1[v]; bI1[k] = N1.I1[v]; bT1[k] = N1.T1[v];
+        bD2[k] = N1.D2[v]; bI2[k] = N1.I2[v]; bT2[k] = N1.T2[v];
+        bL1[k] = N1.I1[v] >= 0 ? limb[N1.I1[v]] : -1;
+      }
+    }
+    for (let i = 0; i < N; i++) {
+      const csx = sx[i], csy = sy[i], csz = sz[i], cdx = dx[i], cdy = dy[i], cdz = dz[i], cil = invL2[i];
+      const cr0 = r0[i], cdr = dr[i], li = limb[i];
+      const reach = Math.max(cr0, cr0 + cdr) + margin;
+      let cx0 = Math.floor((Math.min(csx, csx + cdx) - reach - gx0) * inv), cx1 = Math.floor((Math.max(csx, csx + cdx) + reach - gx0) * inv);
+      let cy0 = Math.floor((Math.min(csy, csy + cdy) - reach - gy0) * inv), cy1 = Math.floor((Math.max(csy, csy + cdy) + reach - gy0) * inv);
+      let cz0 = Math.floor((Math.min(csz, csz + cdz) - reach - gz0) * inv), cz1 = Math.floor((Math.max(csz, csz + cdz) + reach - gz0) * inv);
+      if (cx0 < 0) cx0 = 0; if (cy0 < 0) cy0 = 0; if (cz0 < 0) cz0 = 0;
+      if (cx1 >= GX) cx1 = GX - 1; if (cy1 >= GY) cy1 = GY - 1; if (cz1 >= GZ) cz1 = GZ - 1;
+      // Long diagonal capsules: skip buckets whose centre is out of reach.
+      const test = (cx1 - cx0 + 1) * (cy1 - cy0 + 1) * (cz1 - cz0 + 1) > 27;
+      const lim = reach + h * 0.87, lim2 = lim * lim;
+      for (let cz = cz0; cz <= cz1; cz++) {
+        const bz = gz0 + (cz + 0.5) * h - csz;
+        for (let cy = cy0; cy <= cy1; cy++) {
+          const by = gy0 + (cy + 0.5) * h - csy;
+          const row = GX * (cy + GY * cz);
+          // nothing in this whole row of buckets (the surface is thin)
+          if (start[row + cx0] === start[row + cx1 + 1]) continue;
+          for (let cx = cx0; cx <= cx1; cx++) {
+            const k0 = start[row + cx], k1 = start[row + cx + 1];
+            if (k0 === k1) continue;
+            if (test) {
+              const bx = gx0 + (cx + 0.5) * h - csx;
+              let t = (bx * cdx + by * cdy + bz * cdz) * cil;
+              if (t < 0) t = 0; else if (t > 1) t = 1;
+              const ux = bx - cdx * t, uy = by - cdy * t, uz = bz - cdz * t;
+              if (ux * ux + uy * uy + uz * uz > lim2) continue;
+            }
+            for (let k = k0; k < k1; k++) {
+              const px = qx[k] - csx, py = qy[k] - csy, pz = qz[k] - csz;
+              let t = (px * cdx + py * cdy + pz * cdz) * cil;
+              if (t < 0) t = 0; else if (t > 1) t = 1;
+              const ux = px - cdx * t, uy = py - cdy * t, uz = pz - cdz * t;
+              const d = Math.sqrt(ux * ux + uy * uy + uz * uz) - (cr0 + cdr * t);
+              if (d < bD2[k]) {                             // (D2 ≥ D1 always: one test rejects most)
+                if (d < bD1[k]) {
+                  if (li !== bL1[k]) { bD2[k] = bD1[k]; bI2[k] = bI1[k]; bT2[k] = bT1[k]; bL1[k] = li; }
+                  bD1[k] = d; bI1[k] = i; bT1[k] = t;
+                } else if (li !== bL1[k]) { bD2[k] = d; bI2[k] = i; bT2[k] = t; }
+              }
+            }
+          }
+        }
+      }
+    }
+    const { D1, I1, T1, D2, I2, T2 } = N1;
+    for (let k = 0; k < count; k++) {
+      const v = order[k];
+      D1[v] = bD1[k]; I1[v] = bI1[k]; T1[v] = bT1[k];
+      D2[v] = bD2[k]; I2[v] = bI2[k]; T2[v] = bT2[k];
+    }
+  }
+  function nearestCapsules(pos, V, C, margin, aa) {
+    const N1 = {
+      D1: new Float32Array(V).fill(1e9), I1: new Int32Array(V).fill(-1), T1: new Float32Array(V),
+      D2: new Float32Array(V).fill(1e9), I2: new Int32Array(V).fill(-1), T2: new Float32Array(V),
+    };
+    splatCapsules(pos, C, margin, Math.max(1.0, 2 * aa), N1, null);
+    // Vertices farther out than the first pass is guaranteed complete
+    // for (a tall bump crest, a repair vein, a stray fragment — a couple
+    // of percent): second pass, wider reach, just for them.
+    const D1 = N1.D1;
+    let far = 0;
+    for (let v = 0; v < V; v++) if (D1[v] > margin) far++;
+    if (far > 0) {
+      const sel = new Int32Array(far);
+      for (let v = 0, n = 0; v < V; v++) if (D1[v] > margin) sel[n++] = v;
+      const wide = margin * 3.2;
+      splatCapsules(pos, C, wide, 1.5 * wide, N1, sel);
+    }
+    return N1;
+  }
+
+  // Relief signal straight from the mesh: how far each vertex stands
+  // proud of (or sunk below) a smoothed copy of the surface, in mm along
+  // its normal. Positive on bump crests, negative in pits and creases.
+  function paintMeshRelief(pos, idx, nrm, V, iters) {
+    const relief = new Float32Array(V);
+    if (!idx || !nrm) return relief;
+    let cur = new Float32Array(pos.subarray(0, V * 3));
+    let acc = new Float32Array(V * 3);
+    const cnt = new Uint16Array(V);
+    for (let i = 0; i < idx.length; i++) { if (cnt[idx[i]] < 65000) cnt[idx[i]] += 2; }
+    for (let it = 0; it < iters; it++) {
+      acc.fill(0);
+      for (let i = 0; i < idx.length; i += 3) {
+        const a = idx[i] * 3, b = idx[i + 1] * 3, c = idx[i + 2] * 3;
+        const axv = cur[a], ayv = cur[a + 1], azv = cur[a + 2];
+        const bxv = cur[b], byv = cur[b + 1], bzv = cur[b + 2];
+        const cxv = cur[c], cyv = cur[c + 1], czv = cur[c + 2];
+        acc[a] += bxv + cxv; acc[a + 1] += byv + cyv; acc[a + 2] += bzv + czv;
+        acc[b] += axv + cxv; acc[b + 1] += ayv + cyv; acc[b + 2] += azv + czv;
+        acc[c] += axv + bxv; acc[c + 1] += ayv + byv; acc[c + 2] += azv + bzv;
+      }
+      for (let v = 0; v < V; v++) {
+        const n = cnt[v];
+        if (n === 0) { acc[v * 3] = cur[v * 3]; acc[v * 3 + 1] = cur[v * 3 + 1]; acc[v * 3 + 2] = cur[v * 3 + 2]; continue; }
+        const k = 1 / n;
+        acc[v * 3] *= k; acc[v * 3 + 1] *= k; acc[v * 3 + 2] *= k;
+      }
+      const t = cur; cur = acc; acc = t;
+    }
+    for (let v = 0; v < V; v++) {
+      const o = v * 3;
+      relief[v] = (pos[o] - cur[o]) * nrm[o] + (pos[o + 1] - cur[o + 1]) * nrm[o + 1] + (pos[o + 2] - cur[o + 2]) * nrm[o + 2];
+    }
+    return relief;
+  }
+
+  // Features of vertex F relative to capsule i at axial parameter t.
+  function paintFeatures(C, F, i, t) {
+    const dxi = C.dx[i], dyi = C.dy[i], dzi = C.dz[i];
+    const cx = C.sx[i] + dxi * t, cy = C.sy[i] + dyi * t, cz = C.sz[i] + dzi * t;
+    let qx = F.x - cx, qy = F.y - cy, qz = F.z - cz;
+    const dist = Math.sqrt(qx * qx + qy * qy + qz * qz);
+    const iv = dist > 1e-9 ? 1 / dist : 0;
+    qx *= iv; qy *= iv; qz *= iv;
+    const rad = C.r0[i] + C.dr[i] * t;
+    const l = C.limb[i];
+    const L = C.limbLen[l];
+    const s = C.s0[i] + C.len[i] * t;
+    F.part = C.part[i];
+    F.s = s; F.L = L;
+    F.u = L > 1e-6 ? s / L : 0.5;
+    F.rad = rad;
+    F.dn = dist - rad;
+    const axx = C.ax[i], axy = C.ay[i], axz = C.az[i];
+    const ex = C.e1x[i], ey = C.e1y[i], ez = C.e1z[i];
+    const fx = axy * ez - axz * ey, fy = axz * ex - axx * ez, fz = axx * ey - axy * ex;
+    F.th = Math.atan2(qx * fx + qy * fy + qz * fz, qx * ex + qy * ey + qz * ez);
+    F.lat = qx * axx + qy * axy + qz * axz;
+    F.face = F.nx * qx + F.ny * qy + F.nz * qz;
+    const ox = cx - C.cx, oy = cy - C.cy, oz = cz - C.cz;
+    const ol = Math.sqrt(ox * ox + oy * oy + oz * oz);
+    F.out = ol > 1e-6 ? (qx * ox + qy * oy + qz * oz) / ol : 0;
+    F.la = C.limbA[l]; F.lb = C.limbB[l];
+    F.depth = C.depth[i];
+    F.g = (C.depth[i] + F.u) / C.treeDepth;
+    F.baseR = C.limbBaseR[l]; F.tipR = C.limbTipR[l];
+    F.ui = (C.segK[i] + t) / C.limbSegs[l];        // position along the limb by segment count
+    F.px = cx; F.py = cy; F.pz = cz;   // nearest point on the limb axis
+  }
+
+  // Which colourway a build wears: chosen by seed, shifted by the
+  // "Next colorway" button.
+  function morphIndex(creature, seed, shift) {
+    const sch = SCHEMES[creature] || SCHEMES.radiolarian;
+    const n = sch.morphs.length;
+    return ((Math.floor(pHash01((seed >>> 0) ^ 0x2545f491) * n) + (shift | 0)) % n + n) % n;
+  }
+
+  // Colour every vertex. Plain typed arrays in (positions, normals,
+  // triangle index), a Float32Array of linear RGB out, so it runs the
+  // same on the page and in the worker. `inset` (mm) is how far the
+  // mesh surface stands off thin limbs — they are fattened to about the
+  // field's voxel size — see the search below.
+  function paint(pos, nrm, idx, C, shift, inset) {
+    const V = (pos.length / 3) | 0;
+    const col = new Float32Array(V * 3);
+    const mi = morphIndex(C.creature, C.seed, shift);
+    const morph = C.scheme.morphs[mi];
+    const P = morph.P;
+    const shade = C.scheme.shade;
+
+    // Mean edge length (sampled) — the finest pattern detail this mesh
+    // can carry; pattern edges are softened to it so they never stair-step
+    // along triangle edges.
+    let aa = 0.5;
+    if (idx && idx.length >= 3) {
+      const stride = Math.max(3, Math.floor(idx.length / 3 / 4000) * 3);
+      let sum = 0, n = 0;
+      for (let i = 0; i + 2 < idx.length; i += stride) {
+        const a = idx[i] * 3, b = idx[i + 1] * 3;
+        const ex = pos[a] - pos[b], ey = pos[a + 1] - pos[b + 1], ez = pos[a + 2] - pos[b + 2];
+        sum += Math.sqrt(ex * ex + ey * ey + ez * ez); n++;
+      }
+      if (n) aa = sum / n;
+    }
+    // Relief over roughly a millimetre of surface, whatever the density.
+    const U = C.U;
+    const iters = Math.max(1, Math.min(3, Math.round((0.8 * Math.max(U, 0.5) / aa) * (0.8 * Math.max(U, 0.5) / aa))));
+    const relief = paintMeshRelief(pos, idx, nrm, V, iters);
+    const reliefScale = 1 / (0.16 * Math.max(U, 0.4) + 0.12 * aa);
+
+    const T = {
+      U, aa, n3: C.n3, n3b: C.n3b, wor: C.wor, C,
+      treeDepth: C.treeDepth, maxRad: C.maxRad, halfDim: C.halfDim, seed: C.seed,
+      cx: C.cx, cy: C.cy, cz: C.cz,
+      chambers: C.chambers,
+    };
+    const F = {
+      x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0, cav: 0, hN: 0, rN: 0,
+      part: 0, s: 0, L: 0, u: 0, rad: 0, dn: 0, th: 0, lat: 0, face: 0, out: 0,
+      la: 0, lb: 0, depth: 0, g: 0, baseR: 0, tipR: 0, ui: 0, px: 0, py: 0, pz: 0,
+      cr: 0, cg: 0, cb: 0,
+    };
+    const bw = Math.min(1.2 * Math.max(U, 0.5), 0.45 * Math.max(U, 0.5) + 0.6 * aa);   // joint blend width (mm)
+    const LUT = SRGB_LUT;
+    // Nearest-limb search. A vertex on a thin twig sits roughly one
+    // voxel-radius off the twig's nominal surface (the field fattens
+    // anything thinner than a voxel), and a dense creature has dozens of
+    // other twigs within that distance. So the search runs from a point
+    // pulled INWARD along the normal by that stand-off: it lands on or
+    // inside the limb the vertex belongs to, a ~1 mm reach is enough,
+    // and each vertex meets a handful of candidates instead of dozens.
+    // (Features are still measured from the true vertex position.)
+    let probe = pos, margin;
+    if (inset > 0 && nrm) {
+      probe = new Float32Array(V * 3);
+      for (let i = 0; i < V * 3; i++) probe[i] = pos[i] - nrm[i] * inset;
+      margin = Math.max(1.0, 0.5 * inset + 0.6);
+    } else {
+      margin = Math.max(1.6, 1.4 * aa);
+    }
+    const { D1, I1, T1, D2, I2, T2 } = nearestCapsules(probe, V, C, margin, aa);
+
+    for (let v = 0; v < V; v++) {
+      const o = v * 3;
+      const x = pos[o], y = pos[o + 1], z = pos[o + 2];
+      const i1 = I1[v], t1 = T1[v], d1 = D1[v], i2 = I2[v], t2 = T2[v], d2 = D2[v];
+
+      F.x = x; F.y = y; F.z = z;
+      if (nrm) { F.nx = nrm[o]; F.ny = nrm[o + 1]; F.nz = nrm[o + 2]; }
+      let cv = relief[v] * reliefScale;
+      F.cav = cv < -1 ? -1 : cv > 1 ? 1 : cv;
+      F.hN = (y - C.minY) / C.spanY;
+      {
+        const rx = x - C.cx, ry = y - C.cy, rz = z - C.cz;
+        F.rN = Math.sqrt(rx * rx + ry * ry + rz * rz) / C.halfDim;
+      }
+
+      let r, g, b;
+      if (i1 < 0) {
+        // Truly isolated: shade as an untyped limb from position alone.
+        F.part = 0; F.s = 0; F.L = 0; F.u = 0.5; F.rad = 1; F.dn = 0; F.th = 0; F.lat = 0; F.face = 1; F.out = 0;
+        F.la = 0.5; F.lb = 0.5; F.depth = 0; F.g = 0.35; F.baseR = 1; F.tipR = 1; F.ui = 0.5; F.px = x; F.py = y; F.pz = z;
+        shade(F, P, T);
+        r = F.cr; g = F.cg; b = F.cb;
+      } else {
+        paintFeatures(C, F, i1, t1);
+        shade(F, P, T);
+        r = F.cr; g = F.cg; b = F.cb;
+        // Where a different limb is almost as close, cross-fade so joints
+        // read as grown together rather than cut.
+        if (i2 >= 0 && d2 - d1 < bw) {
+          let w = 1 - (d2 - d1) / bw;
+          w = 0.5 * w * w * (3 - 2 * w);
+          paintFeatures(C, F, i2, t2);
+          shade(F, P, T);
+          r += (F.cr - r) * w; g += (F.cg - g) * w; b += (F.cb - b) * w;
+        }
+      }
+      r = r < 0 ? 0 : r > 1 ? 1 : r; g = g < 0 ? 0 : g > 1 ? 1 : g; b = b < 0 ? 0 : b > 1 ? 1 : b;
+      col[o] = LUT[(r * 1024 + 0.5) | 0];
+      col[o + 1] = LUT[(g * 1024 + 0.5) | 0];
+      col[o + 2] = LUT[(b * 1024 + 0.5) | 0];
+    }
+    return { colors: col, morph: mi };
+  }
+
+  // --- shared finishing touches -------------------------------------
+  // Relief: bump crests catch a paler tone, pits and creases pool a dark
+  // one — what makes a painted surface read as grown rather than printed.
+  // Inner faces of a hollow shell get the scheme's "inside" colour.
+  function paintFinish(F, P, T) {
+    const c = F.cav;
+    if (c > 0) pMix(F, P.crest, c * P.crestK); else pMix(F, P.pit, -c * P.pitK);
+    if (F.face < -0.15 && F.dn < -0.2 * T.U) {
+      const k = pStep(0.15, 0.6, -F.face);
+      if (P.nacre) {
+        // Mother-of-pearl: a pastel that drifts with the facing direction.
+        const h = 0.5 + 0.5 * Math.sin(3.1 * (F.nx * 1.3 + F.ny * 0.7 + F.nz * 1.9) + 2.0 * T.n3(F.x * 0.05 / T.U, F.y * 0.05 / T.U, F.z * 0.05 / T.U));
+        pRampMix(F, P.nacre, h, k * 0.9);
+      } else {
+        pMix(F, P.inside, k * 0.85);
+      }
+    }
+  }
+  // Repeating colour bands. `B` = [end0,r,g,b, end1,r,g,b, …] with ends
+  // rising to 1; f is the position within one period, e the edge softness
+  // (same units as f).
+  function pBands(F, B, f, e) {
+    const n = B.length / 4;
+    let o = (n - 1) * 4;
+    F.cr = B[o + 1]; F.cg = B[o + 2]; F.cb = B[o + 3];
+    let start = 0;
+    for (let i = 0; i < n; i++) {
+      o = i * 4;
+      const w = pStep(start, start + 2 * e, f);
+      if (w > 0) { F.cr += (B[o + 1] - F.cr) * w; F.cg += (B[o + 2] - F.cg) * w; F.cb += (B[o + 3] - F.cb) * w; }
+      start = B[o];
+    }
+  }
+  function pcBands(...pairs) {            // pcBands(end, hex, end, hex, …)
+    const n = pairs.length / 2, a = new Float32Array(n * 4);
+    for (let i = 0; i < n; i++) {
+      const c = pcHex(pairs[i * 2 + 1]);
+      a[i * 4] = pairs[i * 2]; a[i * 4 + 1] = c[0]; a[i * 4 + 2] = c[1]; a[i * 4 + 3] = c[2];
+    }
+    return a;
+  }
+
+  // ===================================================================
+  // CORALLINE — a reef colony. Branches deepen from an old dark base to
+  // pale growing ends that light up at the very tips (staghorn corals do
+  // exactly this), ringed with growth bands and freckled with polyp dots.
+  // The plumage — bells, fiddleheads, polyps — is ONE bloom, like the
+  // polyps of a single colony: its colour drifts slowly across the
+  // bouquet between two related tones (a patch of the reef leaning one
+  // way, the next the other) rather than changing from blossom to
+  // blossom, and each kind only varies the theme (veined petals, ribbed
+  // fiddleheads paling toward the coil, light-tipped tentacles).
+  // Mushrooms are the accent: a warted cap, pale gills, a ringed stalk.
+  // ===================================================================
+  function shadeCoralline(F, P, T) {
+    const U = T.U, aa = T.aa, x = F.x, y = F.y, z = F.z;
+    const part = F.part;
+    if (part === PP.mushroomCap) {
+      const crown = pSat(F.lat * 0.5 + 0.5);            // 1 on top, 0 underneath
+      pRamp(F, P.cap, pSat(crown * 1.15 - 0.1 + 0.08 * T.n3(x * 0.3 / U, y * 0.3 / U, z * 0.3 / U)));
+      // Warts: pale raised patches, on the upper surface only.
+      const c = Math.max(0.9 * U, F.rad * 0.36);
+      const w = T.wor(x / c, y / c, z / c);
+      const wart = (1 - pStep(0.2 + 0.14 * w.id, 0.2 + 0.14 * w.id + aa / c, w.f1)) * pStep(0.42, 0.6, crown);
+      pMix(F, P.wart, wart * P.wartK);
+      // Striated margin + pale gills underneath.
+      const under = 1 - pStep(0.25, 0.45, crown);
+      if (under > 0) {
+        pMix(F, P.gill, under);
+        pMul(F, 1 - 0.22 * under * (0.5 + 0.5 * Math.cos(F.th * 14)));
+      }
+    } else if (part === PP.mushroomGill) {
+      pSet(F, P.gill);
+      pMul(F, 0.82 + 0.18 * pSat(F.u * 1.4));
+    } else if (part === PP.mushroomStalk) {
+      pRamp(F, P.stalk, F.u);
+      // fibrous streaks running up the stalk + a skirt ring
+      pMul(F, 0.9 + 0.1 * Math.cos(F.th * 9 + F.s * 0.8 / U));
+      pMix(F, P.wart, pBand(F.u - 0.72, 0.045, 0.03) * 0.8);
+    } else {
+      // Colony patches: one slow field for the whole bouquet.
+      const patch = T.n3(x * 0.016 / U + 3.1, y * 0.016 / U, z * 0.016 / U - 1.7);
+      if (part === PP.bellCalyx || part === PP.bellPetal || part === PP.curl || part === PP.polyp) {
+        // Where this blossom sits between the two bloom tones: mostly the
+        // patch, a little its own.
+        const lean = pStep(-0.22, 0.26, patch + (F.lb - 0.5) * 0.3);
+        const jit = (F.la - 0.5) * 0.22;
+        let t, rim = 0, k = 1;
+        if (part === PP.bellCalyx) { t = 0.08; k = 0.86; }
+        else if (part === PP.bellPetal) {
+          t = F.u * 0.92 + jit;
+          k = 0.9 + 0.1 * Math.cos(F.th * 5);                 // veining along the petal
+          rim = pStep(0.8, 0.98, F.u) * 0.55;
+        } else if (part === PP.curl) {
+          t = 0.12 + F.u * 0.9 + jit;                          // paler toward the coil
+          k = 0.93 + 0.07 * Math.cos(F.s * 5.2 / U);           // pinna ribs
+        } else {
+          t = 0.22 + F.u * 0.6 + jit;
+          rim = pStep(0.8, 0.98, F.u) * 0.65;                 // light-tipped tentacles
+        }
+        t = pSat(t);
+        pRamp(F, P.bloomA, t);
+        pRampMix(F, P.bloomB, t, lean);
+        pMul(F, k);
+        pMix(F, P.rim, rim);
+      } else {
+        const g = F.g;
+        // The same field shifts both the ramp position and the hue, so
+        // regions of the bouquet differ like neighbouring colonies.
+        pRamp(F, P.stem, pSat(g * 1.02 + patch * 0.16 + (F.la - 0.5) * 0.10));
+        pHue(F, patch * P.hueDrift + (F.lb - 0.5) * 0.035);
+        // Growth rings: thin dark bands, strongest on the old thick wood.
+        const period = (2.4 + 2.0 * F.lb) * U;
+        const dRing = Math.abs(pFract(F.s / period + F.la) - 0.5) * period;
+        pMix(F, P.ring, pBand(dRing, 0.16 * U, aa * 0.8) * 0.5 * (1 - pStep(0.35, 0.85, g)));
+        // Polyp freckles.
+        const c = 1.55 * U;
+        const w = T.wor(x / c, y / c, z / c);
+        if (w.id > 0.3) {
+          const dot = 1 - pStep(0.2, 0.2 + aa / c, w.f1);
+          pMix(F, P.speck, dot * 0.8 * pStep(0.12, 0.4, g));
+        }
+        // Lit tips on the outermost twigs.
+        if (F.depth >= T.treeDepth - 1) {
+          const tip = pStep(0.5, 0.97, F.u);
+          pRampMix(F, P.tip, pSat((F.u - 0.5) * 2), tip);
+        }
+      }
+    }
+    paintFinish(F, P, T);
+  }
+
+  // ===================================================================
+  // ACANTHARIAN — warning colours. The great spines wear repeating bands
+  // (lionfish rays, coral-snake rings, banded-urchin quills), the central
+  // body is spotted like a boxfish or a fire salamander, the satellite
+  // bodies are poison-dart-frog bright with their own ringed spines, and
+  // the blooms are tropical flowers.
+  // ===================================================================
+  function shadeAcantharian(F, P, T) {
+    const U = T.U, aa = T.aa, x = F.x, y = F.y, z = F.z;
+    switch (F.part) {
+      case PP.parentCore: {
+        pSet(F, P.core);
+        pMul(F, 0.92 + 0.12 * T.n3(x * 0.12 / U, y * 0.12 / U, z * 0.12 / U));
+        const c = Math.max(1.6 * U, F.rad * P.coreCell);
+        const w = T.wor(x / c, y / c, z / c);
+        const r0 = 0.2 + 0.12 * w.id, e = aa / c;
+        pMix(F, P.coreHalo, 1 - pStep(r0 + 0.1, r0 + 0.1 + e, w.f1));
+        pMix(F, P.coreSpot, 1 - pStep(r0, r0 + e, w.f1));
+        break;
+      }
+      case PP.parentSpine: {
+        const period = P.bandPeriod * U * (0.8 + 0.4 * F.la);
+        const f = pFract(F.s / period + F.la * 7 + 0.1 * T.n3(x * 0.1 / U, y * 0.1 / U, z * 0.1 / U));
+        pBands(F, P.bands, f, Math.max(0.012, aa / period * 0.6));
+        pMix(F, P.core, (1 - pStep(0.0, 0.07, F.u)) * 0.8);        // grows out of the body colour
+        pMix(F, P.spineTip, pStep(0.9, 0.99, F.u));
+        break;
+      }
+      case PP.childCore: {
+        pSet(F, P.child);
+        const fr = 1.5 / Math.max(F.rad, 0.8 * U);
+        const n = T.n3b(x * fr + 9.2, y * fr, z * fr - 4.4);
+        pMix(F, P.childBlotch, pStep(P.blotchAt, P.blotchAt + 0.07 + aa * fr, n));
+        break;
+      }
+      case PP.childSpine: {
+        const period = P.cPeriod * U * (0.85 + 0.3 * F.la);
+        pBands(F, P.cbands, pFract(F.s / period + F.lb), Math.max(0.02, aa / period * 0.6));
+        pMix(F, P.child, (1 - pStep(0.0, 0.12, F.u)) * 0.85);
+        pMix(F, P.childTip, pStep(0.82, 0.98, F.u));
+        break;
+      }
+      case PP.flowerStem: {
+        pRamp(F, P.stemR, F.u);
+        break;
+      }
+      case PP.flowerPetal: {
+        pRamp(F, P.petal, pSat(F.u * 1.05));
+        if (P.petalRing > 0) {
+          // passion-flower corona: fine cross-banding
+          const pr = P.petalRing * U;
+          pMix(F, P.petalRingC, pBand(pFract(F.s / pr) - 0.5, 0.2, Math.max(0.04, aa / pr)) * 0.75);
+        }
+        pMul(F, 0.9 + 0.1 * Math.cos(F.th * 6));
+        pMix(F, P.petalTip, pStep(0.88, 0.99, F.u));
+        break;
+      }
+      default: {
+        pSet(F, P.core);
+      }
+    }
+    paintFinish(F, P, T);
+  }
+
+  // ===================================================================
+  // FORAMINIFERAN — shells. The main spiral is a chambered nautilus
+  // (flame stripes on the outer whorl fading to a white umbilicus, a
+  // dark suture at every chamber), an opalised ammonite, or a spotted
+  // flamingo-tongue; side whorls carry the row-of-squares pattern of a
+  // lettered cone or cowrie spots; fuzz is anemone-tipped, filaments are
+  // piped cord, the inside is mother-of-pearl.
+  // ===================================================================
+  function shadeForam(F, P, T) {
+    const U = T.U, aa = T.aa, x = F.x, y = F.y, z = F.z;
+    const part = F.part;
+    if (part === PP.fuzz) {
+      pRamp(F, P.fuzz, pSat(F.u * 1.25 - 0.2));
+    } else if (part === PP.filament) {
+      const period = 2.3 * U;
+      pBands(F, P.fil, pFract(F.s / period), Math.max(0.03, aa / period * 0.6));
+    } else if (part === PP.spine) {
+      pRamp(F, P.spine, F.u);
+    } else {
+      // --- tube surfaces: main shell and whorls ---
+      const isMain = part === PP.shell || part === 0;
+      // Phase that advances one unit per `k` tube-radii of travel, so the
+      // pattern grows with the shell the way real shell banding does.
+      const ra = Math.max(F.baseR, 0.3 * U), rb = Math.max(F.tipR, 0.3 * U);
+      const k = P.stripeK;
+      let phase;
+      if (Math.abs(rb - ra) > 1e-3 * ra && F.L > 1e-6) {
+        phase = (F.L / (k * (rb - ra))) * Math.log(1 + (rb - ra) * F.s / (F.L * ra));
+      } else {
+        phase = F.s / (k * ra);
+      }
+      const mode = isMain ? P.mainMode : P.whorlMode;
+      if (mode === 0) {
+        // Nautilus: flame stripes sweeping back from the outer edge.
+        pRamp(F, P.ground, F.u + 0.15 * T.n3(x * 0.04 / U, y * 0.04 / U, z * 0.04 / U));
+        const lean = (1 - F.out) * (1 - F.out);
+        const st = phase - 0.42 * lean + 0.2 * T.n3(x * 0.07 / U, y * 0.07 / U + 5.5, z * 0.07 / U);
+        const cs = Math.cos(st * 6.283185307179586);
+        const e = Math.min(0.6, 4.5 * aa / Math.max(k * F.rad, 1e-3));
+        let m = pStep(0.05 - e, 0.05 + e, cs);
+        m *= pStep(-0.55, 0.1, F.out);                    // none toward the umbilicus
+        m *= 1 - pStep(0.9, 0.985, F.u);                  // the newest chamber is unmarked
+        if (m > 0) pRampMix(F, P.stripe, 0.5 + 0.5 * T.n3b(x * 0.1 / U, y * 0.1 / U, z * 0.1 / U), m);
+      } else if (mode === 1) {
+        // Opalised ammonite: iridescent flakes between dark fracture lines.
+        const c = Math.max(1.8 * U, F.rad * 0.8);
+        const w = T.wor(x / c, y / c, z / c, true);
+        const h = pFract(0.6 * T.n3(x * 0.022 / U, y * 0.022 / U, z * 0.022 / U) + 0.33 * w.id + 0.06 * phase + (isMain ? 0 : 0.4 + F.la * 0.3));
+        pRamp(F, P.opal, h);
+        pMul(F, 0.82 + 0.3 * w.id);
+        pMix(F, P.crack, 1 - pStep(0.035, 0.035 + 1.2 * aa / c, w.f2 - w.f1));
+      } else if (mode === 2) {
+        // Flamingo tongue: outlined blotches on a pale ground.
+        pRamp(F, P.ground, F.u);
+        const c = Math.max(2.2 * U, F.rad * 1.05);
+        const w = T.wor(x / c, y / c, z / c);
+        const r0 = 0.24 + 0.14 * w.id, e = aa / c;
+        pMix(F, P.ocRing, 1 - pStep(r0 + 0.07, r0 + 0.07 + e, w.f1));
+        pMix(F, P.ocFill, 1 - pStep(r0, r0 + e, w.f1));
+      } else if (mode === 3) {
+        // Lettered cone: spiral rows of dark squares, every third row a
+        // warm band.
+        pSet(F, P.whorlGround);
+        const nRows = Math.max(4, Math.min(14, Math.round(6.283185307179586 * ra / (2.3 * U))));
+        const row = (F.th / 6.283185307179586 + 0.5) * nRows;
+        const ri = Math.floor(row), rf = row - ri;
+        const er = Math.max(0.05, aa * nRows / (6.283185307179586 * Math.max(F.rad, 1e-3)));
+        const inRow = pStep(0.18 - er, 0.18 + er, rf) * (1 - pStep(0.82 - er, 0.82 + er, rf));
+        const dashP = 2.6 * U;
+        const df = pFract(F.s / dashP + pHash01(ri * 31 + (T.seed & 1023)));
+        const ed = Math.max(0.04, aa / dashP);
+        const dash = pStep(0.12 - ed, 0.12 + ed, df) * (1 - pStep(0.68 - ed, 0.68 + ed, df));
+        if (((ri % 3) + 3) % 3 === 0) pMix(F, P.whorlBand, inRow * 0.9);
+        else pMix(F, P.whorlMark, inRow * dash);
+      } else {
+        // Tiger cowrie: crowded dark spots with soft halos.
+        pSet(F, P.whorlGround);
+        const c = Math.max(1.5 * U, F.rad * 0.85);
+        const w = T.wor(x / c, y / c, z / c);
+        const r0 = 0.2 + 0.18 * w.id, e = aa / c;
+        pMix(F, P.spotHalo, (1 - pStep(r0, r0 + 0.2, w.f1)) * 0.7);
+        pMix(F, P.spot, 1 - pStep(r0, r0 + e, w.f1));
+      }
+      // Sutures: a dark seam where each chamber pinches in.
+      if (T.chambers > 0) {
+        const cf = Math.abs(pFract(T.chambers * F.ui) - 0.5);        // 0 at the seam
+        const seamMm = cf * F.L / T.chambers;
+        pMix(F, P.suture, pBand(seamMm, 0.22 * U, aa) * P.sutureK);
+      }
+    }
+    paintFinish(F, P, T);
+  }
+
+  // ===================================================================
+  // RADIOLARIAN — skin patterns. A mandarinfish maze of outlined blue-
+  // green bands on orange; the blue rings of a blue-ringed octopus on
+  // ochre; or a poison frog's black net over a hot-to-cold gradient. The
+  // polyhedral accents become peacock-feather eyes, the inner struts are
+  // banded.
+  // ===================================================================
+  function shadeRadiolarian(F, P, T) {
+    const U = T.U, aa = T.aa, x = F.x, y = F.y, z = F.z;
+    const part = F.part;
+    if (part === PP.accent) {
+      // Concentric eye: colour by distance from the accent's centre.
+      const rho = (F.dn + F.rad) / Math.max(F.rad, 1e-3);
+      pRamp(F, P.eye, pSat((rho - 0.5) / 0.85));
+    } else if (part === PP.link) {
+      const period = 3.0 * U;
+      pBands(F, P.link, pFract(F.s / period + F.la), Math.max(0.03, aa / period * 0.6));
+    } else {
+      const g = part === 0 ? 0.3 : F.g;
+      const slow = T.n3(x * 0.02 / U + 7.7, y * 0.02 / U, z * 0.02 / U);
+      if (P.mode === 0) {
+        // Mandarinfish: isolines of a noise field make a wandering maze.
+        pRamp(F, P.base, pSat(g * 0.9 + 0.2 * slow + 0.15));
+        const f = 0.075 / U;
+        const n = T.n3(x * f, y * f, z * f) + 0.45 * T.n3b(x * f * 2.1, y * f * 2.1, z * f * 2.1);
+        const v = Math.sin(n * P.lines * 3.141592653589793);
+        const e = 0.1 + 0.25 * aa / U;
+        const body = pStep(0.1 - e, 0.1 + e, v);
+        if (body > 0) pRampMix(F, P.lineA, 0.5 + 0.5 * slow + 0.3 * (g - 0.5), body);
+        pMix(F, P.outline, pBand(v - 0.1, 0.1, e) * 0.9);
+        pRampMix(F, P.tip, pSat((g - 0.78) * 4.5), pStep(0.78, 0.98, g) * 0.92);
+      } else if (P.mode === 1) {
+        // Blue-ringed octopus: ochre skin, darker saddles, electric rings.
+        pRamp(F, P.base, pSat(g + 0.18 * slow));
+        const nb = T.n3b(x * 0.05 / U, y * 0.05 / U, z * 0.05 / U);
+        pMix(F, P.blotch, pStep(0.12, 0.3, nb) * 0.75);
+        const c = 6.2 * U;
+        const w = T.wor(x / c, y / c, z / c);
+        if (w.id > 0.25) {
+          const e = aa / c;
+          const rr = 0.2 + 0.08 * w.id;
+          pMix(F, P.ringCore, 1 - pStep(rr + 0.1, rr + 0.1 + e, w.f1));
+          pMix(F, P.ring, pBand(w.f1 - rr, 0.045, e));
+          pMix(F, P.ringGlow, pBand(w.f1 - rr, 0.012, e) * 0.7);
+        }
+        pRampMix(F, P.tip, pSat((g - 0.8) * 5), pStep(0.8, 0.98, g) * 0.8);
+      } else {
+        // Reticulated poison frog: hot core to cold limbs under a black net.
+        pRamp(F, P.base, pSat(g * 1.05 + 0.1 * slow));
+        const c = (3.4 + 1.2 * (1 - g)) * U;
+        const w = T.wor(x / c, y / c, z / c);
+        const e = aa / c;
+        // Spots swell along the limbs until only a net of colour is left.
+        const size = 0.12 + 0.34 * pStep(0.25, 0.75, g);
+        pMix(F, P.net, (1 - pStep(size, size + e + 0.02, w.f1)) * (w.id > 0.12 ? 1 : 0));
+        pRampMix(F, P.tip, pSat((g - 0.85) * 6), pStep(0.85, 0.99, g) * 0.85);
+      }
+    }
+    paintFinish(F, P, T);
+  }
+
+  const SCHEMES = {
+    coralline: {
+      shade: shadeCoralline,
+      morphs: [
+        {
+          // Salmon staghorn skeleton with lilac-lit tips; blooms from
+          // magnificent-anemone violet to bubble-tip rose; fly-agaric caps.
+          name: 'staghorn coral · fly agaric · anemone',
+          mat: { rough: 0.5, coat: 0.35, coatRough: 0.3, irid: 0 },
+          P: {
+            stem: pcRamp(0x35172b, 0x7a2f4c, 0xc2505a, 0xee8468, 0xfab98c, 0xfee4c0),
+            tip: pcRamp(0x8a6cff, 0xb9d2ff, 0xf4fbff),
+            ring: pcHex(0x2a0f2a), speck: pcHex(0xfff3da), hueDrift: 0.05,
+            cap: pcRamp(0xf7a23a, 0xe2401f, 0xc8160f), wart: pcHex(0xfff7e8), wartK: 0.95,
+            gill: pcHex(0xf6e3c0), stalk: pcRamp(0xe9dcc0, 0xfbf3df),
+            bloomA: pcRamp(0x47259e, 0x8658ee, 0xd6bfff),
+            bloomB: pcRamp(0xa81c68, 0xf558a0, 0xffcfe2),
+            rim: pcHex(0xffe3f2),
+            pit: pcHex(0x1e0a2e), pitK: 0.5, crest: pcHex(0xfff0e0), crestK: 0.3, inside: pcHex(0x3a0f2f),
+          },
+        },
+        {
+          // A chromodorid sea slug: ultramarine to cyan, pinstriped dark,
+          // dotted yellow, with gills and horns from chanterelle gold to
+          // ember orange.
+          name: 'sea-slug blues · golden chanterelle',
+          mat: { rough: 0.42, coat: 0.6, coatRough: 0.2, irid: 0 },
+          P: {
+            stem: pcRamp(0x07123f, 0x12349a, 0x1f6fe0, 0x35b8ee, 0x9be8f5, 0xf0fdff),
+            tip: pcRamp(0xff7a14, 0xffb52e, 0xffe96a),
+            ring: pcHex(0x050b2a), speck: pcHex(0xffd23a), hueDrift: 0.045,
+            cap: pcRamp(0xffe08a, 0xf6a81e, 0xe07a10), wart: pcHex(0xfff4c8), wartK: 0.55,
+            gill: pcHex(0xffe7a8), stalk: pcRamp(0xf2d58c, 0xfff1c4),
+            bloomA: pcRamp(0xe06a08, 0xffae28, 0xffe98a),
+            bloomB: pcRamp(0xc8340c, 0xff7418, 0xffc266),
+            rim: pcHex(0xfffbe0),
+            pit: pcHex(0x040a26), pitK: 0.5, crest: pcHex(0xdff6ff), crestK: 0.3, inside: pcHex(0x1a0a3c),
+          },
+        },
+        {
+          // A gorgonian: blood-red to orange skeleton snowed with white
+          // polyps (blushing apricot in places); amethyst-deceiver caps.
+          name: 'red sea fan · amethyst deceiver',
+          mat: { rough: 0.5, coat: 0.35, coatRough: 0.3, irid: 0 },
+          P: {
+            stem: pcRamp(0x3a0a0a, 0x8a1a12, 0xc92a1a, 0xe8501e, 0xf5781e, 0xffa040),
+            tip: pcRamp(0xfff0cc, 0xffffff, 0xffffff),
+            ring: pcHex(0x2a0606), speck: pcHex(0xfffbea), hueDrift: 0.04,
+            cap: pcRamp(0xb89ae8, 0x7b4bc4, 0x5a2fa0), wart: pcHex(0xe9dcff), wartK: 0.5,
+            gill: pcHex(0xc9b3f0), stalk: pcRamp(0xb9a3e0, 0xe6daf8),
+            bloomA: pcRamp(0xf2a68a, 0xffe6d8, 0xffffff),
+            bloomB: pcRamp(0xe87a70, 0xffc0b4, 0xffefe8),
+            rim: pcHex(0xffffff),
+            pit: pcHex(0x240505), pitK: 0.5, crest: pcHex(0xfff0c8), crestK: 0.3, inside: pcHex(0x2a0a1a),
+          },
+        },
+      ],
+    },
+    acantharian: {
+      shade: shadeAcantharian,
+      morphs: [
+        {
+          name: 'lionfish · boxfish · dart frog · heliconia',
+          mat: { rough: 0.32, coat: 0.8, coatRough: 0.12, irid: 0 },
+          P: {
+            bands: pcBands(0.34, 0x5e1a16, 0.44, 0xf7ead2, 0.78, 0xb4552c, 1.0, 0xf7ead2), bandPeriod: 6.5,
+            spineTip: pcHex(0xfff6e6),
+            core: pcHex(0xf3c220), coreSpot: pcHex(0x18203a), coreHalo: pcHex(0xfff2a8), coreCell: 0.34,
+            child: pcHex(0x1d4fc4), childBlotch: pcHex(0x0a0c16), blotchAt: 0.12,
+            cbands: pcBands(0.5, 0xf5ead0, 1.0, 0x1f2c5c), cPeriod: 2.4, childTip: pcHex(0xff5a26),
+            stemR: pcRamp(0x2f7a34, 0x6fae3a, 0xc9d24a),
+            petal: pcRamp(0xc8161e, 0xe8301e, 0xff7a1a, 0xffd23a), petalTip: pcHex(0x4fb043), petalRing: 0, petalRingC: pcHex(0xffffff),
+            pit: pcHex(0x2a0d0a), pitK: 0.45, crest: pcHex(0xfff3dc), crestK: 0.25, inside: pcHex(0x40100c),
+          },
+        },
+        {
+          name: 'coral snake · fire salamander · bird-of-paradise',
+          mat: { rough: 0.3, coat: 0.85, coatRough: 0.1, irid: 0 },
+          P: {
+            bands: pcBands(0.36, 0xd3241b, 0.46, 0xffd82a, 0.86, 0x14110f, 1.0, 0xffd82a), bandPeriod: 7.5,
+            spineTip: pcHex(0xffd82a),
+            core: pcHex(0x17140f), coreSpot: pcHex(0xffc81a), coreHalo: pcHex(0xff8a14), coreCell: 0.5,
+            child: pcHex(0xd9261c), childBlotch: pcHex(0x1a1010), blotchAt: 0.3,
+            cbands: pcBands(0.6, 0x2a3ab0, 1.0, 0x6fa8ff), cPeriod: 3.0, childTip: pcHex(0xbfe0ff),
+            stemR: pcRamp(0x4f6f4a, 0x8aa06a, 0xc8c88a),
+            petal: pcRamp(0xff6a00, 0xff9a14, 0xffc23a, 0xffe07a), petalTip: pcHex(0x3a3ad0), petalRing: 0, petalRingC: pcHex(0xffffff),
+            pit: pcHex(0x0c0a08), pitK: 0.45, crest: pcHex(0xfff3dc), crestK: 0.22, inside: pcHex(0x3a0a08),
+          },
+        },
+        {
+          name: 'banded urchin · mantis shrimp · passion flower',
+          mat: { rough: 0.3, coat: 0.85, coatRough: 0.1, irid: 0.15 },
+          P: {
+            bands: pcBands(0.5, 0x2a1838, 1.0, 0xf3eefc), bandPeriod: 5.0,
+            spineTip: pcHex(0xf3eefc),
+            core: pcHex(0x1a9a6a), coreSpot: pcHex(0xfffbf0), coreHalo: pcHex(0x0c3a2c), coreCell: 0.3,
+            child: pcHex(0xff5a2a), childBlotch: pcHex(0x12304a), blotchAt: 0.18,
+            cbands: pcBands(0.5, 0x18b4c8, 1.0, 0x0e4a8a), cPeriod: 2.2, childTip: pcHex(0xffe45a),
+            stemR: pcRamp(0x2a6a3a, 0x58a04a, 0xa8d06a),
+            petal: pcRamp(0x5a2fd0, 0x8a5af0, 0xc8a8ff, 0xffffff), petalTip: pcHex(0xffe45a), petalRing: 1.3, petalRingC: pcHex(0xffffff),
+            pit: pcHex(0x140a22), pitK: 0.45, crest: pcHex(0xffffff), crestK: 0.22, inside: pcHex(0x2a0a3a),
+          },
+        },
+      ],
+    },
+    foraminiferan: {
+      shade: shadeForam,
+      morphs: [
+        {
+          name: 'chambered nautilus · lettered cone · anemone',
+          mat: { rough: 0.26, coat: 1.0, coatRough: 0.08, irid: 0.3 },
+          P: {
+            mainMode: 0, whorlMode: 3, stripeK: 1.25,
+            ground: pcRamp(0xfbf5e9, 0xf6ead4, 0xf1dfc2),
+            stripe: pcRamp(0x7a2a12, 0xa8431d, 0xc8642a),
+            suture: pcHex(0x6a3a22), sutureK: 0.55,
+            whorlGround: pcHex(0xfbf3e2), whorlMark: pcHex(0x2b1810), whorlBand: pcHex(0xf0a23a),
+            spot: pcHex(0x5a2f14), spotHalo: pcHex(0xc89a6a),
+            fuzz: pcRamp(0xf6e6d0, 0xffb6cf, 0xff4f9a),
+            fil: pcBands(0.5, 0x3a2014, 1.0, 0xf6ead4),
+            spine: pcRamp(0xf6ead4, 0xffb060, 0xff6a1e),
+            nacre: pcRamp(0xfde9ef, 0xe6f3ff, 0xe9fff2, 0xfff6dc, 0xf3e6ff),
+            pit: pcHex(0x8a5a3a), pitK: 0.35, crest: pcHex(0xffffff), crestK: 0.25, inside: pcHex(0xfde9ef),
+          },
+        },
+        {
+          name: 'opalised ammonite · purple urchin',
+          mat: { rough: 0.22, coat: 1.0, coatRough: 0.06, irid: 0.8 },
+          P: {
+            mainMode: 1, whorlMode: 1, stripeK: 1.4,
+            ground: pcRamp(0x3a2a22, 0x3a2a22),
+            opal: pcRamp(0xb3121e, 0xff5a14, 0xffc21e, 0x7fd62a, 0x10a86a, 0x1478d0, 0x5a2fd0, 0xb3121e),
+            crack: pcHex(0x1c1210),
+            suture: pcHex(0x120c0a), sutureK: 0.8,
+            whorlGround: pcHex(0x3a2a22), whorlMark: pcHex(0x1c1210), whorlBand: pcHex(0xc89a3a),
+            spot: pcHex(0x1c1210), spotHalo: pcHex(0x3a2a22),
+            fuzz: pcRamp(0x3a2a22, 0xc89a3a, 0xffe69a),
+            fil: pcBands(0.5, 0x2a1c14, 1.0, 0xc89a3a),
+            spine: pcRamp(0x3a2470, 0x7a56d0, 0xd9c8ff),
+            nacre: pcRamp(0x2a1c3a, 0x5a2a6a, 0x1a4a6a, 0x1a6a4a),
+            pit: pcHex(0x120c0a), pitK: 0.5, crest: pcHex(0xfff6dc), crestK: 0.2, inside: pcHex(0x2a1c3a),
+          },
+        },
+        {
+          name: 'flamingo tongue · tiger cowrie · pink murex',
+          mat: { rough: 0.26, coat: 1.0, coatRough: 0.08, irid: 0.2 },
+          P: {
+            mainMode: 2, whorlMode: 4, stripeK: 1.25,
+            ground: pcRamp(0xfff4ea, 0xffe9dc, 0xffe0d0),
+            ocFill: pcHex(0xff9628), ocRing: pcHex(0x1a1210),
+            suture: pcHex(0xc89a8a), sutureK: 0.5,
+            whorlGround: pcHex(0xe8eef2), whorlMark: pcHex(0x3a2214), whorlBand: pcHex(0x9a6a3a),
+            spot: pcHex(0x3a2214), spotHalo: pcHex(0x9a6a3a),
+            fuzz: pcRamp(0x2a1c18, 0x6a4a3a, 0xfff6ea),
+            fil: pcBands(0.5, 0xff7a1e, 1.0, 0xfff0e0),
+            spine: pcRamp(0xffe0e8, 0xff8fb0, 0xff4a86),
+            nacre: pcRamp(0xffd0dc, 0xffe6ee, 0xfff0e0),
+            pit: pcHex(0x9a6a5a), pitK: 0.35, crest: pcHex(0xffffff), crestK: 0.25, inside: pcHex(0xffd0dc),
+          },
+        },
+      ],
+    },
+    radiolarian: {
+      shade: shadeRadiolarian,
+      morphs: [
+        {
+          name: 'mandarinfish · peacock feather',
+          mat: { rough: 0.3, coat: 0.9, coatRough: 0.1, irid: 0.2 },
+          P: {
+            mode: 0, lines: 3.2,
+            base: pcRamp(0xd9480f, 0xff7a14, 0xffa51e, 0xf2c230),
+            lineA: pcRamp(0x0e5fb0, 0x118fc0, 0x16c8b4, 0x3fe08a),
+            outline: pcHex(0x081a3c),
+            tip: pcRamp(0x1a3fd0, 0x5a2fd8, 0x9a4fe8),
+            eye: pcRamp(0x0a1030, 0x1a50e0, 0x18c0c8, 0xc88a1e, 0x2f9a3a, 0x16602a),
+            link: pcBands(0.5, 0xff8a1e, 1.0, 0x0e5fb0),
+            pit: pcHex(0x061230), pitK: 0.4, crest: pcHex(0xfff0c0), crestK: 0.22, inside: pcHex(0x0a2a4a),
+          },
+        },
+        {
+          name: 'blue-ringed octopus · tiger',
+          mat: { rough: 0.34, coat: 0.85, coatRough: 0.12, irid: 0.1 },
+          P: {
+            mode: 1,
+            base: pcRamp(0xa8742a, 0xd9a03a, 0xe8c46a, 0xf3e0a8),
+            blotch: pcHex(0x5a3414),
+            ring: pcHex(0x18a8ff), ringCore: pcHex(0x3a2410), ringGlow: pcHex(0x9fe8ff),
+            tip: pcRamp(0xf3e0a8, 0xfff6dc, 0xffffff),
+            eye: pcRamp(0x0a1e5a, 0x18a8ff, 0xd9a03a, 0x5a3414, 0xf3e0a8),
+            link: pcBands(0.55, 0xf08a1e, 1.0, 0x1a120c),
+            pit: pcHex(0x3a220c), pitK: 0.4, crest: pcHex(0xfff3d0), crestK: 0.22, inside: pcHex(0x2a1408),
+          },
+        },
+        {
+          name: 'reticulated poison frog · morpho',
+          mat: { rough: 0.28, coat: 0.95, coatRough: 0.08, irid: 0.25 },
+          P: {
+            mode: 2,
+            base: pcRamp(0xff3a14, 0xff7a14, 0xffc21e, 0x35d0b0, 0x18a0e0, 0x1a50e0),
+            net: pcHex(0x0c0c12),
+            tip: pcRamp(0x1a50e0, 0x3a2fd0, 0x0c0c12),
+            eye: pcRamp(0x0a0a14, 0x0c3aa0, 0x1a8cff, 0x7fd0ff, 0x0c0c12),
+            link: pcBands(0.5, 0x0c0c12, 1.0, 0x18c8e0),
+            pit: pcHex(0x08080c), pitK: 0.4, crest: pcHex(0xfff0d0), crestK: 0.22, inside: pcHex(0x14060a),
+          },
+        },
+      ],
+    },
+  };
+
+  return { PARTS: PP, STRIDE, buildContext, paint, morphIndex, schemes: SCHEMES };
+}
+const PAINT = paintModule(makeNoise3D);
+
 // Swap the shared material's tint to match the selected metal preset. All
 // meshes (body + rings) share this material reference, so the swap takes
 // effect on the next render frame without rebuilding geometry.
@@ -2326,7 +3530,6 @@ function dropOrbitProxy() {
   if (!orbitProxy) return;
   orbitProxyGroup.remove(orbitProxy.mesh);
   orbitProxy.mesh.geometry.dispose();
-  if (orbitProxy.mesh.material !== material) orbitProxy.mesh.material.dispose();
   if (orbitProxy.forBody) orbitProxy.forBody.visible = true;
   orbitProxy = null;
   invalidate();
@@ -2341,7 +3544,7 @@ function ensureOrbitProxy() {
   dropOrbitProxy();
   if (lb.bodyMesh.geometry.getIndex().count / 3 <= ORBIT_PROXY_BUDGET * 2) return null;
   const m = new THREE.Mesh(finishDisplayGeom(lb.baseGeom, lb.eff, ORBIT_PROXY_BUDGET), material);
-  if (state.colorize) applyColorizeMaterial(m, lb.branches);
+  if (!carrySurfaceColor(lb.bodyMesh, m)) applySurfaceColor(m, lb.branches);
   m.visible = false;
   orbitProxyGroup.add(m);
   orbitProxy = { mesh: m, forBody: lb.bodyMesh };
@@ -2551,6 +3754,7 @@ function generateRadiolarianStructure(s) {
       parent: null,
       tangent: dir.clone(),
       wobble: rng() * Math.PI * 2,
+      colorType: 'root',
     });
   }
   // Grow subtrees from each root (do this after all roots exist so
@@ -2649,6 +3853,7 @@ function grow(parent, s, rng, branches, accents) {
       parent,
       tangent: placed.dir.clone(),
       wobble: rng() * Math.PI * 2,
+      colorType: 'limb',
     };
     branches.push(child);
     grow(child, s, rng, branches, accents);
@@ -4341,6 +5546,7 @@ async function buildBodyBase(branches, accents, s, previewVoxels = 96, parentTok
     if (rawVerts === 0) { raw.dispose(); geom = null; comp = { nComp: 0, vertComp: null }; return; }
     geom = perfTime('weld', () => fastMergeVertices(raw, 1e-4));
     raw.dispose();
+    geom.userData.fieldVoxel = f.voxel;      // for the view-only painter
     comp = perfTime('components', () => countComponents(geom));
   };
 
@@ -4627,6 +5833,7 @@ function finishDisplayGeom(baseGeom, s, budget) {
   const willCluster = baseTris * Math.pow(4, lv) > budget * 1.25;
   applyVertexTexture(geom, s, willCluster, 1 / Math.pow(2, printLv - lv));
   if (willCluster) geom = clusterToBudget(geom, budget);
+  geom.userData.fieldVoxel = baseGeom.userData.fieldVoxel;   // for the view-only painter
   return geom;
 }
 
@@ -4680,6 +5887,8 @@ function buildCoarsePreviewGeom(branches, accents, s, voxels) {
   raw.dispose();
   fastComputeNormals(geom);
   applyVertexTexture(geom, s, false, 0.05);
+  geom.userData.fieldVoxel = f.voxel;        // for the view-only painter
+  geom.userData.coarseChord = grid.voxel * 1.5;
   return geom;
 }
 
@@ -6317,6 +7526,7 @@ function generateCorallineStructure(s) {
         depth, parent: 0,
         tangent: chainDir.clone(),
         wobble: 0,
+        colorType: 'tendril',
       });
     }
   }
@@ -6451,6 +7661,7 @@ function generateCorallineStructure(s) {
       r0: calyxR, r1: calyxR,
       depth: maxDepth, parent: 0,
       tangent: tipDir.clone(), wobble: 0,
+      colorType: 'bellCalyx',
     });
     const [p1, p2] = buildPerps(tipDir);
     const petals = 6;
@@ -6472,6 +7683,7 @@ function generateCorallineStructure(s) {
         r0: tipR * 1.0, r1: tipR * 0.3,
         depth: maxDepth, parent: 0,
         tangent: petalDir, wobble: 0,
+        colorType: 'bellPetal',
       });
     }
   }
@@ -6499,6 +7711,7 @@ function generateCorallineStructure(s) {
         depth: maxDepth, parent: 0,
         tangent: new THREE.Vector3().subVectors(next, prev).normalize(),
         wobble: 0,
+        colorType: 'curl',
       });
       prev = next;
     }
@@ -6526,6 +7739,7 @@ function generateCorallineStructure(s) {
         r0: tipR * 0.55, r1: tipR * 0.12,
         depth: maxDepth, parent: 0,
         tangent: dir, wobble: 0,
+        colorType: 'polyp',
       });
     }
   }
@@ -6773,7 +7987,7 @@ function generateForaminiferanStructure(s) {
     };
   }
 
-  function pushPolyline(points, tubeAt, depthHint, parentHint) {
+  function pushPolyline(points, tubeAt, depthHint, parentHint, colorType) {
     for (let i = 0; i < points.length - 1; i++) {
       const t0 = i / (points.length - 1);
       const t1 = (i + 1) / (points.length - 1);
@@ -6784,6 +7998,7 @@ function generateForaminiferanStructure(s) {
         r0: tubeAt(t0), r1: tubeAt(t1),
         depth: depthHint, parent: parentHint,
         tangent, wobble: 0,
+        colorType,
       });
     }
   }
@@ -6798,7 +8013,7 @@ function generateForaminiferanStructure(s) {
   });
   relaxPolyline(main.points, main.pointR);
   const mainTubeAt = makeTubeAt(tubeStart, tubeEnd, chambers, bulge);
-  pushPolyline(main.points, mainTubeAt, 0, null);
+  pushPolyline(main.points, mainTubeAt, 0, null, 'shell');
   polylines.push({ points: main.points, pointR: main.pointR });
 
   // ---- Recursive sub-trunks (v1.32.10 / maximalist v1.32.11) ----
@@ -6858,7 +8073,7 @@ function generateForaminiferanStructure(s) {
 
       relaxPolyline(sub.points, sub.pointR);
       const subTubeAt = makeTubeAt(localTubeR, subTubeEnd, chambers, bulge);
-      pushPolyline(sub.points, subTubeAt, depthLevel + 1, 0);
+      pushPolyline(sub.points, subTubeAt, depthLevel + 1, 0, 'whorl');
       polylines.push({ points: sub.points, pointR: sub.pointR });
 
       // Recurse — each sub spawns half as many sub-subs.
@@ -6924,6 +8139,7 @@ function generateForaminiferanStructure(s) {
             r0: bumpR, r1: bumpR * 0.6,
             depth: 2, parent: 0,
             tangent: lateral.clone(), wobble: 0,
+            colorType: 'fuzz',
           });
         }
       }
@@ -6962,6 +8178,7 @@ function generateForaminiferanStructure(s) {
               depth: 2, parent: 0,
               tangent: new THREE.Vector3().subVectors(filPt, prev).normalize(),
               wobble: 0,
+              colorType: 'filament',
             });
           }
           prev = filPt;
@@ -6995,6 +8212,7 @@ function generateForaminiferanStructure(s) {
           depth: 1, parent: null,
           tangent: radial.clone(),
           wobble: 0,
+          colorType: 'spine',
         });
       }
     }
@@ -7728,6 +8946,7 @@ function applySymmetry(branches, accents, s) {
         depth: b.depth,
         parent: b.parent,
         tangent: symVec(b.tangent, tx),
+        colorType: b.colorType,   // view-only part tag (not read by the field)
       });
     }
     for (const a of accents) {
@@ -7899,32 +9118,476 @@ function fmtTris(n) {
   return String(n | 0);
 }
 
-// Colorize mode (v1.32.67): tint a mesh by morphology part-type for
-// visualization. Uses a fresh MeshPhysicalMaterial (not a clone of the
-// metal preset) so the colors read as colors, with a clearcoat layer
-// for a wet/lacquered sheen (v1.32.72). The shared metal material is
-// untouched.
-function applyColorizeMaterial(mesh, branches) {
-  const old = mesh.material;
-  mesh.material = new THREE.MeshPhysicalMaterial({
-    color: 0xffffff,
-    vertexColors: true,
-    metalness: 0.35,
-    roughness: 0.22,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.05,
-    flatShading: false,
-  });
-  if (old && old !== material) old.dispose();
-  colorizeMesh(mesh, branches);
-  mesh.userData.colorized = true;
+// Surface colour (view-only; the STL never sees any of it). Every body
+// mesh on screen wears one of three looks:
+//   'natural' — the per-creature living coloration (default, v1.32.84),
+//   'part'    — flat tint by morphology part type (the Colorize view),
+//   'plain'   — the selected print metal.
+// The two coloured looks use shared materials (non-metal, clearcoated,
+// so colours read as colours); the metal preset material is untouched.
+const colorizeMaterial = new THREE.MeshPhysicalMaterial({
+  color: 0xffffff, vertexColors: true,
+  metalness: 0.35, roughness: 0.22, clearcoat: 1.0, clearcoatRoughness: 0.05,
+  flatShading: false,
+});
+const naturalMaterial = new THREE.MeshPhysicalMaterial({
+  color: 0xffffff, vertexColors: true,
+  metalness: 0.0, roughness: 0.4, clearcoat: 0.6, clearcoatRoughness: 0.15,
+  flatShading: false,
+});
+// Each colourway brings its own finish: velvety coral, porcelain shell
+// with a nacre sheen, wet amphibian gloss.
+function tuneNaturalMaterial(morph) {
+  const m = (morph && morph.mat) || {};
+  naturalMaterial.roughness = m.rough ?? 0.4;
+  naturalMaterial.clearcoat = m.coat ?? 0.6;
+  naturalMaterial.clearcoatRoughness = m.coatRough ?? 0.15;
+  naturalMaterial.iridescence = m.irid ?? 0;
 }
-function removeColorizeMaterial(mesh) {
-  const old = mesh.material;
+let naturalColorwayShift = 0;        // "Next colorway" clicks this session
+
+// ---- structure → paint context ----
+// The structure a mesh was built from, so it can be (re)painted at any
+// time: branches[] → { accents, src (state snapshot), ctx / lite (page-
+// side contexts — full, and packed for coarse previews — built on first
+// use), wkey (its context in the worker) }.
+const paintSources = new WeakMap();
+function registerPaintSource(branches, accents, eff) {
+  paintSources.set(branches, { accents, src: { ...eff }, ctx: null, lite: null, liteLen: 0, wkey: 0 });
+}
+function paintSourceFor(branches) {
+  let e = paintSources.get(branches);
+  if (!e) {
+    e = { accents: [], src: { ...effectiveState(state) }, ctx: null, lite: null, liteLen: 0, wkey: 0 };
+    paintSources.set(branches, e);
+  }
+  return e;
+}
+function paintMeta(src) {
+  return { creature: src.creatureType || 'radiolarian', seed: src.seed >>> 0, chambers: src.foramChambers | 0 };
+}
+// Pack a structure's capsules for PAINT.buildContext — on the page or,
+// transferred, in the worker. Adds what the body build adds on its own:
+// Radiolarian inner links (regenerated from their seeded stream, so the
+// same struts) and polyhedral accents.
+// `mergeLen` > 0 packs for a COARSE preview mesh: runs of short segments
+// within one limb are joined into chords of about that length — just as
+// the coarse field builder does (mergeChainsForPreview) — so a wavy
+// 30k-capsule creature paints from a few thousand. Joins never cross a
+// limb boundary, so limbs keep their numbering and their colours.
+function flattenPaintList(branches, accents, src, mergeLen = 0) {
+  let list = branches;
+  const extra = [];
+  if ((src.creatureType || 'radiolarian') === 'radiolarian') {
+    const links = generateInnerLinks(branches, src, mulberry32((src.seed >>> 0) ^ 0x4e54c0de));
+    for (const l of links) { l.colorType = 'link'; extra.push(l); }
+  }
+  if (accents) {
+    for (const a of accents) {
+      extra.push({ start: a.pos, end: a.pos, r0: a.size, r1: a.size, depth: 0, tangent: a.axis, colorType: 'accent' });
+    }
+  }
+  if (extra.length) list = branches.concat(extra);
+  const S = PAINT.STRIDE, parts = PAINT.PARTS, N = list.length;
+  const flat = new Float32Array(N * S);
+  let n = 0, runLen = 0, prevLen = 0;
+  for (let i = 0; i < N; i++) {
+    const b = list[i];
+    const part = parts[b.colorType] || 0, depth = b.depth || 0;
+    if (mergeLen > 0) {
+      const len = b.start.distanceTo(b.end);
+      if (n > 0 && len >= 0.05 && len < mergeLen && prevLen >= 0.05 && runLen < mergeLen) {
+        const p = (n - 1) * S;
+        const ex = flat[p + 3] - b.start.x, ey = flat[p + 4] - b.start.y, ez = flat[p + 5] - b.start.z;
+        if (flat[p + 9] === part && flat[p + 8] === depth && ex * ex + ey * ey + ez * ez < 1e-8) {
+          flat[p + 3] = b.end.x; flat[p + 4] = b.end.y; flat[p + 5] = b.end.z;
+          flat[p + 7] = b.r1 || 0;
+          runLen += len; prevLen = len;
+          continue;
+        }
+      }
+      runLen = len; prevLen = len;
+    }
+    const o = n++ * S;
+    flat[o] = b.start.x; flat[o + 1] = b.start.y; flat[o + 2] = b.start.z;
+    flat[o + 3] = b.end.x; flat[o + 4] = b.end.y; flat[o + 5] = b.end.z;
+    flat[o + 6] = b.r0 || 0; flat[o + 7] = b.r1 || 0;
+    flat[o + 8] = depth;
+    flat[o + 9] = part;
+    if (b.tangent) { flat[o + 10] = b.tangent.x; flat[o + 11] = b.tangent.y; flat[o + 12] = b.tangent.z; }
+  }
+  return { flat: n === N ? flat : flat.subarray(0, n * S), N: n };
+}
+// The page-side context, built on first use (a few ms). It serves the
+// small meshes painted on the spot, and everything when there is no
+// worker. A coarse preview mesh gets its own, packed to the coarse
+// field's chord length (see flattenPaintList).
+function paintContextFor(branches, mergeLen = 0) {
+  const e = paintSourceFor(branches);
+  if (mergeLen > 0) {
+    if (!e.lite || e.liteLen !== mergeLen) {
+      e.lite = perfTime('paint-index', () => {
+        const { flat, N } = flattenPaintList(branches, e.accents, e.src, mergeLen);
+        return PAINT.buildContext(flat, N, paintMeta(e.src));
+      });
+      e.liteLen = mergeLen;
+    }
+    return e.lite;
+  }
+  if (!e.ctx) {
+    e.ctx = perfTime('paint-index', () => {
+      const { flat, N } = flattenPaintList(branches, e.accents, e.src);
+      return PAINT.buildContext(flat, N, paintMeta(e.src));
+    });
+  }
+  return e.ctx;
+}
+// A mesh's page-side context: coarse previews say which chord length
+// their field was built with.
+function paintContextForMesh(mesh, branches) {
+  return paintContextFor(branches, mesh.geometry.userData.coarseChord || 0);
+}
+function paintMorphFor(branches) {
+  const src = paintSourceFor(branches).src;
+  const creature = src.creatureType || 'radiolarian';
+  const scheme = PAINT.schemes[creature] || PAINT.schemes.radiolarian;
+  return scheme.morphs[PAINT.morphIndex(creature, src.seed, naturalColorwayShift)];
+}
+
+// ---- applying colours to a mesh ----
+function setMeshColors(mesh, colors) {
+  const g = mesh.geometry;
+  if (colors.length !== g.getAttribute('position').count * 3) return false;
+  const cur = g.getAttribute('color');
+  if (cur && cur.array instanceof Float32Array && cur.array.length === colors.length) {
+    cur.array.set(colors);            // same GPU buffer, refreshed
+    cur.needsUpdate = true;
+  } else {
+    g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  }
+  return true;
+}
+// How far a mesh's surface stands off the thin limbs inside it: about
+// 0.85 of the voxel size of the field it was extracted from (recorded
+// on the geometry by the builders; a print mesh shares its build's).
+function paintInsetFor(mesh) {
+  const v = mesh.geometry.userData.fieldVoxel || (lastBuildResult && lastBuildResult.voxel) || 0;
+  return 0.85 * v;
+}
+function paintMeshNow(mesh, C) {
+  const g = mesh.geometry;
+  const nrm = g.getAttribute('normal'), idx = g.getIndex();
+  const r = PAINT.paint(g.getAttribute('position').array, nrm ? nrm.array : null, idx ? idx.array : null, C, naturalColorwayShift, paintInsetFor(mesh));
+  setMeshColors(mesh, r.colors);
+}
+// Carry vertex colours from one mesh of a surface to another mesh of
+// (nearly) the same surface: each target vertex takes a distance-
+// weighted blend of the source vertices around it. This is what a
+// full-resolution mesh wears for the moment before its own colours
+// arrive from the worker, and what the orbit stand-in wears for good.
+function transferVertexColors(srcGeom, dstGeom) {
+  const sc = srcGeom.getAttribute('color');
+  if (!sc) return false;
+  const sp = srcGeom.getAttribute('position').array, scol = sc.array;
+  const SV = srcGeom.getAttribute('position').count;
+  const dp = dstGeom.getAttribute('position').array;
+  const DV = dstGeom.getAttribute('position').count;
+  if (!SV || !DV) return false;
+  let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+  for (let i = 0; i < SV * 3; i += 3) {
+    const x = sp[i], y = sp[i + 1], z = sp[i + 2];
+    if (x < x0) x0 = x; if (x > x1) x1 = x;
+    if (y < y0) y0 = y; if (y > y1) y1 = y;
+    if (z < z0) z0 = z; if (z > z1) z1 = z;
+  }
+  // A dense source is thinned to ~60k vertices (every k-th one — vertex
+  // order is spatially even): the carry is a stand-in, and this keeps
+  // the grid small and each cell to a vertex or two.
+  const stride = Math.max(1, Math.ceil(SV / 60000));
+  const SN = Math.ceil(SV / stride);
+  let h = Math.max(0.25, 1.15 * sampledMeanEdge(srcGeom) * Math.sqrt(stride));
+  const vol = Math.max(1e-9, (x1 - x0 + h) * (y1 - y0 + h) * (z1 - z0 + h));
+  h = Math.max(h, Math.cbrt(vol / 3e6));
+  const inv = 1 / h;
+  const nx = Math.floor((x1 - x0) * inv) + 2, ny = Math.floor((y1 - y0) * inv) + 2, nz = Math.floor((z1 - z0) * inv) + 2;
+  const start = new Int32Array(nx * ny * nz + 1);
+  const cellOf = new Int32Array(SN);
+  for (let n = 0; n < SN; n++) {
+    const v = n * stride;
+    const c = Math.floor((sp[v * 3] - x0) * inv) + nx * (Math.floor((sp[v * 3 + 1] - y0) * inv) + ny * Math.floor((sp[v * 3 + 2] - z0) * inv));
+    cellOf[n] = c;
+    start[c + 1]++;
+  }
+  for (let c = 0; c < start.length - 1; c++) start[c + 1] += start[c];
+  // Source positions and colours, copied out in cell order: each cell's
+  // vertices are then one contiguous run, and the whole table (≤ 60k
+  // rows) stays in cache while a few hundred thousand targets read it.
+  const S6 = new Float32Array(SN * 6);
+  {
+    const fill = start.slice(0, start.length - 1);
+    for (let n = 0; n < SN; n++) {
+      const s = n * stride * 3, k = fill[cellOf[n]]++ * 6;
+      S6[k] = sp[s]; S6[k + 1] = sp[s + 1]; S6[k + 2] = sp[s + 2];
+      S6[k + 3] = scol[s]; S6[k + 4] = scol[s + 1]; S6[k + 5] = scol[s + 2];
+    }
+  }
+
+  const out = new Float32Array(DV * 3);
+  const eps = 0.02 * h * h;
+  let lr = 0.5, lg = 0.5, lb = 0.5;
+  for (let v = 0; v < DV; v++) {
+    const x = dp[v * 3], y = dp[v * 3 + 1], z = dp[v * 3 + 2];
+    // the 2×2×2 block of cells around the vertex
+    const bx = Math.floor((x - x0) * inv - 0.5), by = Math.floor((y - y0) * inv - 0.5), bz = Math.floor((z - z0) * inv - 0.5);
+    let wsum = 0, r = 0, g = 0, b = 0;
+    const cxa = bx < 0 ? 0 : bx, cxb = bx + 1 >= nx ? nx - 1 : bx + 1;
+    if (cxa <= cxb) {
+      for (let cz = bz; cz <= bz + 1; cz++) {
+        if (cz < 0 || cz >= nz) continue;
+        for (let cy = by; cy <= by + 1; cy++) {
+          if (cy < 0 || cy >= ny) continue;
+          // the two x-neighbour cells are adjacent in the table: one run
+          const row = nx * (cy + ny * cz);
+          for (let k = start[row + cxa] * 6, k1 = start[row + cxb + 1] * 6; k < k1; k += 6) {
+            const ex = S6[k] - x, ey = S6[k + 1] - y, ez = S6[k + 2] - z;
+            let w = 1 / (ex * ex + ey * ey + ez * ez + eps);
+            w *= w;                                  // sharper falloff: nearest source dominates
+            r += S6[k + 3] * w; g += S6[k + 4] * w; b += S6[k + 5] * w;
+            wsum += w;
+          }
+        }
+      }
+    }
+    if (wsum > 0) { lr = r / wsum; lg = g / wsum; lb = b / wsum; }
+    // (nothing nearby: reuse the previous vertex's colour — vertex
+    // order is spatially coherent, so it is a near neighbour's)
+    out[v * 3] = lr; out[v * 3 + 1] = lg; out[v * 3 + 2] = lb;
+  }
+  const cur = dstGeom.getAttribute('color');
+  if (cur && cur.array instanceof Float32Array && cur.array.length === out.length) { cur.array.set(out); cur.needsUpdate = true; }
+  else dstGeom.setAttribute('color', new THREE.BufferAttribute(out, 3));
+  return true;
+}
+function wearsNatural(mesh) {
+  return !!(mesh && mesh.material === naturalMaterial && mesh.geometry && mesh.geometry.getAttribute('color'));
+}
+
+// ---- paint worker ----
+// Full-resolution meshes are painted off the main thread: the page
+// packs the structure once per build, copies the mesh arrays over, and
+// swaps the colour buffer in when the answer comes back (~½ s for the
+// default 400k-vertex mesh, during which the page stays responsive and
+// the mesh wears carried-over colours). Small meshes — the coarse first
+// pass, slider-drag previews — are painted on the spot.
+const PAINT_SYNC_TRIS = 130000;
+let paintWorker = null, paintWorkerBroken = false;
+let paintJobSeq = 0, paintCtxKeySeq = 0;
+const paintJobs = new Map();          // job id → { job, mesh, branches, key }
+function paintWorkerSource() {
+  return [
+    '"use strict";',
+    `const TX_GRAD3 = ${JSON.stringify(TX_GRAD3)};`,
+    mulberry32.toString(),
+    makeNoise3D.toString(),
+    paintModule.toString(),
+    'const PAINT = paintModule(makeNoise3D);',
+    `const ctxs = new Map();
+    let queue = [], dropBelow = 0, scheduled = false;
+    // Messages are queued and handled a tick later, so a "drop" sent
+    // after a burst of paint requests is seen before any of them runs.
+    self.onmessage = (ev) => {
+      queue.push(ev.data);
+      if (!scheduled) { scheduled = true; setTimeout(pump, 0); }
+    };
+    function pump() {
+      scheduled = false;
+      const q = queue; queue = [];
+      for (const m of q) if (m.op === 'drop' && m.below > dropBelow) dropBelow = m.below;
+      for (const m of q) {
+        try {
+          if (m.op === 'ctx') {
+            ctxs.set(m.key, PAINT.buildContext(m.flat, m.N, m.meta));
+            while (ctxs.size > 3) ctxs.delete(ctxs.keys().next().value);
+          } else if (m.op === 'paint') {
+            if (m.job < dropBelow) continue;
+            const C = ctxs.get(m.key);
+            if (!C) { self.postMessage({ job: m.job, error: 'no-ctx' }); continue; }
+            const t0 = performance.now();
+            const r = PAINT.paint(m.pos, m.nrm, m.idx, C, m.shift, m.inset);
+            self.postMessage({ job: m.job, colors: r.colors, ms: performance.now() - t0 }, [r.colors.buffer]);
+          }
+        } catch (e) {
+          if (m.op === 'paint') self.postMessage({ job: m.job, error: String((e && e.message) || e) });
+        }
+      }
+    }`,
+  ].join('\n');
+}
+function ensurePaintWorker() {
+  if (paintWorker || paintWorkerBroken) return paintWorker;
+  try {
+    const url = URL.createObjectURL(new Blob([paintWorkerSource()], { type: 'text/javascript' }));
+    paintWorker = new Worker(url);
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    paintWorker.addEventListener('message', onPaintWorkerMessage);
+    paintWorker.addEventListener('error', (e) => failPaintWorker((e && e.message) || 'worker error'));
+  } catch (e) {
+    console.warn('paint worker unavailable — colouring on the main thread:', e.message);
+    paintWorkerBroken = true;
+    paintWorker = null;
+  }
+  return paintWorker;
+}
+// Worker gone: paint whatever was waiting right here, and from now on.
+function failPaintWorker(why) {
+  console.warn('paint worker failed — colouring on the main thread:', why);
+  paintWorkerBroken = true;
+  try { if (paintWorker) paintWorker.terminate(); } catch (_) {}
+  paintWorker = null;
+  const waiting = [...paintJobs.values()];
+  paintJobs.clear();
+  for (const j of waiting) {
+    if (j.mesh.userData.paintJob !== j.job) continue;
+    j.mesh.userData.paintJob = 0;
+    paintMeshNow(j.mesh, paintContextForMesh(j.mesh, j.branches));
+    j.mesh.material = naturalMaterial;
+  }
+  invalidate();
+}
+function onPaintWorkerMessage(ev) {
+  const d = ev.data;
+  if (!d) return;
+  const j = paintJobs.get(d.job);
+  if (!j) return;
+  paintJobs.delete(d.job);
+  const mesh = j.mesh;
+  if (mesh.userData.paintJob !== d.job) return;      // superseded: look changed or mesh retired
+  mesh.userData.paintJob = 0;
+  if (d.error === 'no-ctx') {
+    // The worker dropped this structure's index (it keeps the last
+    // few): send it again and retry.
+    paintSourceFor(j.branches).wkey = 0;
+    if (requestWorkerPaint(mesh, j.branches, j.key)) return;
+  }
+  if (d.error || !d.colors || !setMeshColors(mesh, d.colors)) {
+    if (d.error) console.warn('paint job failed — colouring on the main thread:', d.error);
+    paintMeshNow(mesh, paintContextForMesh(mesh, j.branches));
+  } else if (d.ms != null) {
+    console.log(`paint: ${mesh.geometry.getAttribute('position').count} verts coloured off-thread in ${d.ms | 0}ms`);
+  }
+  mesh.material = naturalMaterial;
+  // The orbit stand-in carried this mesh's provisional colours.
+  if (orbitProxy && orbitProxy.forBody === mesh) dropOrbitProxy();
+  invalidate();
+}
+function requestWorkerPaint(mesh, branches, key) {
+  const w = ensurePaintWorker();
+  if (!w) return false;
+  const e = paintSourceFor(branches);
+  if (!e.wkey) {
+    const { flat, N } = flattenPaintList(branches, e.accents, e.src);
+    e.wkey = ++paintCtxKeySeq;
+    w.postMessage({ op: 'ctx', key: e.wkey, flat, N, meta: paintMeta(e.src) }, [flat.buffer]);
+  }
+  const g = mesh.geometry;
+  const pos = g.getAttribute('position').array.slice();
+  const na = g.getAttribute('normal'), ia = g.getIndex();
+  const nrm = na ? na.array.slice() : null;
+  const idx = ia ? ia.array.slice() : null;
+  const job = ++paintJobSeq;
+  mesh.userData.paintJob = job;
+  paintJobs.set(job, { job, mesh, branches, key });
+  // Only the newest request matters: anything still queued behind it in
+  // the worker is for a mesh or colourway that has been replaced.
+  w.postMessage({ op: 'drop', below: job });
+  for (const k of paintJobs.keys()) if (k < job) paintJobs.delete(k);
+  const transfer = [pos.buffer];
+  if (nrm) transfer.push(nrm.buffer);
+  if (idx) transfer.push(idx.buffer);
+  w.postMessage({ op: 'paint', job, key: e.wkey, pos, nrm, idx, shift: naturalColorwayShift, inset: paintInsetFor(mesh) }, transfer);
+  return true;
+}
+// A new build is starting: nothing queued for the old one is wanted.
+function cancelPaintJobs() {
+  if (paintWorker && paintJobs.size) paintWorker.postMessage({ op: 'drop', below: paintJobSeq + 1 });
+  paintJobs.clear();
+}
+
+function surfaceColorMode() {
+  return state.colorize ? 'part' : state.naturalColor ? 'natural' : 'plain';
+}
+function showColorwayName(morph) {
+  const el = document.getElementById('naturalColorName');
+  if (el) el.textContent = morph ? morph.name : '';
+}
+// The body currently on screen, with the structure it came from — set by
+// presentBody so a look change can repaint even mid-build, and so a new
+// mesh can borrow its predecessor's colours.
+let shownBody = null;
+// Bring `mesh` to the current look. Idempotent: a mesh already wearing
+// (or already waiting for) it — same mode, same colourway — is left alone.
+function applySurfaceColor(mesh, branches) {
+  if (!mesh || !mesh.geometry) return;
+  const mode = branches ? surfaceColorMode() : 'plain';
+  const key = mode === 'natural' ? 'natural:' + naturalColorwayShift : mode;
+  if (mesh.userData.colorKey === key) return;
+  if (mode === 'part') {
+    mesh.userData.paintJob = 0;
+    colorizeMesh(mesh, branches);
+    mesh.material = colorizeMaterial;
+  } else if (mode === 'natural') {
+    const morph = paintMorphFor(branches);
+    tuneNaturalMaterial(morph);
+    showColorwayName(morph);
+    const ia = mesh.geometry.getIndex();
+    const tris = ia ? ia.count / 3 : 0;
+    const small = tris <= PAINT_SYNC_TRIS;
+    if (small || !ensurePaintWorker()) {
+      mesh.userData.paintJob = 0;
+      perfTime('paint', () => paintMeshNow(mesh, paintContextForMesh(mesh, branches)));
+      mesh.material = naturalMaterial;
+    } else {
+      // Exact colours come from the worker. Until they land the mesh
+      // wears the colours of the mesh it replaces (same structure, same
+      // colourway) — or, for a colourway / look change, keeps what it has.
+      const prev = shownBody && shownBody.mesh !== mesh && shownBody.branches === branches &&
+        shownBody.mesh.userData.colorKey === key && wearsNatural(shownBody.mesh) ? shownBody.mesh : null;
+      if (prev && perfTime('paint-carry', () => transferVertexColors(prev.geometry, mesh.geometry))) {
+        mesh.material = naturalMaterial;
+      }
+      requestWorkerPaint(mesh, branches, key);
+    }
+  } else {
+    mesh.userData.paintJob = 0;
+    mesh.material = material;
+    mesh.geometry.deleteAttribute('color');
+  }
+  mesh.userData.colorKey = key;
+}
+// Give `to` the look `from` is wearing by carrying its colours across
+// (the orbit stand-in borrows the body's). False if `from` is not painted.
+function carrySurfaceColor(from, to) {
+  if (!wearsNatural(from) || !transferVertexColors(from.geometry, to.geometry)) return false;
+  to.material = naturalMaterial;
+  to.userData.colorKey = from.userData.colorKey;
+  to.userData.paintJob = 0;
+  return true;
+}
+// Back to bare metal (frees the colour buffer of a mesh leaving the scene).
+function stripSurfaceColor(mesh) {
+  if (!mesh || !mesh.geometry) return;
+  mesh.userData.paintJob = 0;
   mesh.material = material;
-  if (old && old !== material) old.dispose();
   mesh.geometry.deleteAttribute('color');
-  mesh.userData.colorized = false;
+  mesh.userData.colorKey = 'plain';
+}
+function recolorScene() {
+  const lb = lastBuildResult;
+  const body = (lb && lb.bodyMesh) ? { mesh: lb.bodyMesh, branches: lb.branches } : shownBody;
+  if (body && body.mesh && body.mesh.parent === exportGroup) applySurfaceColor(body.mesh, body.branches);
+  if (surfaceColorMode() !== 'natural') showColorwayName(null);
+  dropOrbitProxy();          // its colours would be stale; rebuilt on demand
+  invalidate();
 }
 
 // Put `mesh` (+ rings) on screen, replacing whatever body/preview was
@@ -7941,9 +9604,9 @@ function presentBody(mesh, rings, branches) {
   if (mesh) {
     mesh.visible = true;
     if (mesh.parent !== exportGroup) exportGroup.add(mesh);
-    if (state.colorize && !mesh.userData.colorized) applyColorizeMaterial(mesh, branches);
-    else if (!state.colorize && mesh.userData.colorized) removeColorizeMaterial(mesh);
+    applySurfaceColor(mesh, branches);
   }
+  shownBody = mesh ? { mesh, branches } : null;
   addRingMeshes(rings);
   invalidate();
 }
@@ -8261,12 +9924,13 @@ function rebuildDisplayMesh() {
       // dispose() only releases GPU buffers; a cached print mesh keeps
       // its arrays and can be exported or shown again.
       old.geometry.dispose();
-      if (old.userData.colorized) removeColorizeMaterial(old);
+      stripSurfaceColor(old);
     }
     exportGroup.add(mesh);
     if (slot >= 0) { kids.splice(kids.indexOf(mesh), 1); kids.splice(slot, 0, mesh); }
-    if (state.colorize) applyColorizeMaterial(mesh, lb.branches);
+    applySurfaceColor(mesh, lb.branches);
     lb.bodyMesh = mesh;
+    shownBody = { mesh, branches: lb.branches };
   }
   resetDprLearning();
   refreshStatusLine();
@@ -8310,6 +9974,7 @@ async function generateInner(previewVoxels) {
   // — and neither does any print mesh still being prepared for it.
   lastBuildResult = null;
   cancelPrintPrep();
+  cancelPaintJobs();
   resetDprLearning();
 
   const t0 = performance.now();
@@ -8317,6 +9982,7 @@ async function generateInner(previewVoxels) {
   const { branches: rawBranches, accents: rawAccents } = perfTime('structure', () => generateStructure(eff));
   scaleStructureToSize(rawBranches, rawAccents, eff.size);
   const { branches, accents } = applySymmetry(rawBranches, rawAccents, eff);
+  registerPaintSource(branches, accents, eff);   // for the view-only surface colours
 
   // Rings depend only on the branch graph and their own RNG stream, so
   // they can ride along with every pass.
@@ -8961,26 +10627,42 @@ if (creatureTypeEl) {
   });
 }
 
-// Colorize toggle (v1.32.67) — visualization-only mesh tint by part type.
+// Surface-colour toggles — view-only; both repaint the mesh in place
+// (no rebuild). "Natural coloration" (v1.32.84) is on by default and is
+// remembered per browser; "Color by part type" (the older Colorize
+// view, v1.32.67) overrides it while checked.
 const colorizeEl = document.getElementById('colorize');
 if (colorizeEl) {
   colorizeEl.checked = state.colorize;
   colorizeEl.addEventListener('change', () => {
     state.colorize = colorizeEl.checked;
-    // v1.32.75: fast-path — if a body mesh already exists, just swap
-    // its material (and recolor) in place rather than rebuilding all
-    // geometry. The render loop picks up the change next frame.
-    const bodyMesh = lastBuildResult && lastBuildResult.bodyMesh;
-    if (bodyMesh && lastBuildResult.branches) {
-      if (state.colorize) applyColorizeMaterial(bodyMesh, lastBuildResult.branches);
-      else removeColorizeMaterial(bodyMesh);
-      dropOrbitProxy();          // its tint would be stale; rebuilt on demand
-      invalidate();
-      return;
-    }
-    // A build is in flight (it reads state.colorize when it presents
-    // its mesh) or nothing is built yet.
-    if (!isBuildPending()) scheduleRegen();
+    recolorScene();
+  });
+}
+const naturalColorEl = document.getElementById('naturalColor');
+const colorwayNextEl = document.getElementById('colorwayNext');
+try {
+  const saved = localStorage.getItem('radiolaria.naturalColor');
+  if (saved === '0' || saved === '1') state.naturalColor = saved === '1';
+} catch (_) {}
+function refreshNaturalColorUI() {
+  if (naturalColorEl) naturalColorEl.checked = !!state.naturalColor;
+  if (colorwayNextEl) colorwayNextEl.disabled = surfaceColorMode() !== 'natural';
+}
+if (naturalColorEl) {
+  refreshNaturalColorUI();
+  naturalColorEl.addEventListener('change', () => {
+    state.naturalColor = naturalColorEl.checked;
+    try { localStorage.setItem('radiolaria.naturalColor', state.naturalColor ? '1' : '0'); } catch (_) {}
+    refreshNaturalColorUI();
+    recolorScene();
+  });
+}
+if (colorizeEl) colorizeEl.addEventListener('change', refreshNaturalColorUI);
+if (colorwayNextEl) {
+  colorwayNextEl.addEventListener('click', () => {
+    naturalColorwayShift++;
+    recolorScene();
   });
 }
 
@@ -9052,6 +10734,7 @@ function updateQualityLabels() {
 // at top. Each note is one short line — the full commit body lives in
 // git, this is just the user-visible changelog.
 const VERSION_LOG = [
+  { v: 'v1.32.84', date: '2026-12-19', n: 'Natural coloration — a new Skin toggle, ON by default, that paints every creature in patterns borrowed from living things instead of bare print metal. Each creature type has its own pattern language, and each comes in three named colorways (picked by the seed; the "Next colorway" button steps through them). CORALLINE is a reef colony: branches deepen from old dark wood to pale growing ends with lit tips, ringed with growth bands and freckled with polyp dots; the plumage is one bloom whose colour drifts slowly across the bouquet; mushrooms are the accent, with warted caps, pale gills and ringed stalks — "red sea fan · amethyst deceiver", "staghorn coral · fly agaric · anemone", "sea-slug blues · golden chanterelle". ACANTHARIAN wears warning colours: banded great spines, a spotted central body, poison-frog satellite bodies with ringed spines, tropical-flower blooms — "lionfish · boxfish · dart frog · heliconia", "coral snake · fire salamander · bird-of-paradise", "banded urchin · mantis shrimp · passion flower". FORAMINIFERAN is a shell cabinet: nautilus flame stripes fading to a white umbilicus with a dark suture at every chamber, opalised-ammonite flakes between dark cracks, or flamingo-tongue ocelli; side whorls carry lettered-cone squares or cowrie spots; mother-of-pearl inside — "chambered nautilus · lettered cone · anemone", "opalised ammonite · purple urchin", "flamingo tongue · tiger cowrie · pink murex". RADIOLARIAN is skin: a mandarinfish maze of outlined bands, blue-ringed-octopus rings over tiger-striped limbs, or a poison-frog net; accents become concentric eyes — "mandarinfish · peacock feather", "blue-ringed octopus · tiger", "reticulated poison frog · morpho". How it works: the painter knows the structure, not just the mesh. Every vertex finds the limb it grew from and gets that limb\'s part type, its position along and around the limb, a root-to-tip growth coordinate, which way it faces, and a crest-vs-pit relief signal measured from the mesh itself; the creature\'s shader turns those into stripes, bands, spots, nets and eye-rings, cross-faded where limbs join. Each colorway also sets its own finish (velvety coral, glazed shell with a nacre sheen, wet amphibian gloss). View-only: the STL and the print mesh are untouched — verified byte-identical to the previous version (exported file, and print-mesh fingerprint for all four creatures); generators only carry an extra part tag per capsule. Cost: the full-resolution mesh is coloured in a background worker (well under a second) while it wears colours carried over from the pass before, so the page never waits on it; the coarse first pass and slider-drag previews are coloured on the spot in about 20–30 ms each on the test machine, which did not measurably change drag-preview time with the toggle on versus off. Without Web Workers everything is coloured on the main thread instead. "Color by part type" (the old Colorize view) still exists and overrides Natural coloration while checked; unchecking Natural coloration shows the print metal as before. The toggle is remembered per browser and survives Reset.' },
   { v: 'v1.32.83', date: '2026-12-19', n: 'Display mesh and print mesh are now two different things. The pipeline is split into a BASE (field → marching cubes → connectivity repair — the form itself) and two finishes of that one base: a light DISPLAY mesh for the screen and the full-detail PRINT mesh for the STL. The browser no longer draws — or waits for — millions of triangles nobody can see at screen scale, while the STL is byte-for-byte what it was before (verified: identical file, and identical print mesh across 13 setting combinations and all four creatures). Default Coralline: first form on screen in well under a second, finished view in ~5s (48s two versions ago), 833k triangles on screen instead of 2.2M. (1) Builds in passes: a coarse 64³ form replaces the old creature almost immediately; the full-resolution surface follows, already textured, while connectivity repair finishes behind it. (2) New "Display detail" control (Fast ≤250k / Balanced ≤700k / Fine ≤1.6M / Print-exact): the triangle budget for the screen only; switching re-finishes from the cached base in a fraction of a second with no rebuild; remembered per browser. The texture is a function of position and its amplitude is matched to the print mesh, so bumps sit in the same places at the same height at every level. (3) The print mesh is built on a background worker after the design settles — the page stays interactive — assembled from the source of the very functions the page runs, so there is no second pipeline to drift. Falls back to the main thread if workers are unavailable. (4) STL export: instant when the print mesh is ready (it waits for the worker otherwise), written by a typed-array writer that reproduces three.js\'s exporter byte for byte about ten times faster. (5) Slider drags now show live coarse previews (previously the drag preview rarely finished before being superseded). (6) Orbit relief: if frames still fall below ~30 fps while orbiting, the pixel ratio drops first and then a ~120k-triangle proxy stands in until the camera rests. (7) The printability report\'s triangle line now describes the print mesh (estimated until built, then exact); the status line shows both counts. "Preview quality" is renamed "Resolution" since it sets the grid for screen and STL alike.' },
   { v: 'v1.32.82', date: '2026-12-19', n: 'Performance pass driven by a real-browser profile (headless Chromium, CPU profiler) — every change verified byte-identical: same mesh fingerprint for all four creatures and a byte-for-byte identical exported STL. Default Coralline build 48s → 12s; Radiolarian 148s → 30s. (1) Field snapshot: the connectivity-repair loop rebuilt the ENTIRE SDF — rasterizing every branch — once per added vein (13 times on the default seed, 27 of 48 seconds). The field up to the bridge-union stage is identical every time, so it is now computed once and each repair starts from an exact copy. (2) Wall auto-fix applied up front: the fix depends only on wall, material and voxel size, all known before building, but was discovered after a complete build and triggered a complete second build — and for non-Radiolarian creatures it was applied to a clone and forgotten, so EVERY generate ran the whole pipeline twice. (3) Render on demand: the canvas was redrawn every animation frame forever, even at rest; now only when the camera, mesh or UI changes (0 idle frames). (4) Adaptive pixel ratio: on hi-DPI screens, if orbiting drops below ~30 fps the canvas renders at 1× until the camera rests. (5) Marching cubes skips voxel rows with nothing inside; the sealed-cavity flood uses raster sweeps plus an exact BFS finish and reuses its scratch buffers. (6) New per-stage timing: each build logs a `perf:` line to the console.' },
   { v: 'v1.32.81', date: '2026-07-04', n: 'Sub-tolerance texture-detail cap (Tier 2 of the ultracode review — the one visible-output change, deliberately shipped alone so it can be eyeballed). At Extreme texture detail the mesh is subdivided ×64 so noise octaves can displace at 0.14–0.33mm feature sizes — but a Mesh-simplify tolerance ≥ 0.25mm (the Extreme default and everything above it) clusters those vertices away immediately afterward. The finest subdivision level was computed and then annihilated every rebuild. Now: when simplify tolerance ≥ 0.25mm, effective subdivision is capped at 2 levels (×16), keeping every octave the simplify stage can actually preserve. Cuts the subdivide + texture + simplify-weld stages roughly 4× — the single largest remaining time slice at default settings. Lower simplify settings (Off through Aggressive) still get the full ×64. Visual difference at the defaults is at/below the simplify tolerance, i.e. effectively imperceptible in the final mesh.' },
@@ -9357,6 +11040,7 @@ function refreshUIFromState() {
   if (bodyModeEl) bodyModeEl.value = state.bodyMode;
   if (creatureTypeEl) creatureTypeEl.value = state.creatureType;
   if (colorizeEl) colorizeEl.checked = state.colorize;
+  refreshNaturalColorUI();
   refreshCreatureSection();
   refreshWallEnabled();
   refreshBodyModeWarn();
@@ -9521,7 +11205,7 @@ adpResetBtn.addEventListener('click', () => {
 });
 
 document.getElementById('resetBtn').addEventListener('click', () => {
-  { const dd = state.displayDetail; Object.assign(state, DEFAULTS); state.displayDetail = dd; }  // Display detail is a view preference — Reset leaves it alone
+  { const dd = state.displayDetail, nc = state.naturalColor; Object.assign(state, DEFAULTS); state.displayDetail = dd; state.naturalColor = nc; }  // Display detail and Natural coloration are view preferences — Reset leaves them alone
   refreshUIFromState();
   scheduleRegen();
 });
