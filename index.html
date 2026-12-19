@@ -670,12 +670,24 @@
       <section class="ctrl-card">
         <div class="section-header">Render</div>
         <div class="ctrl">
-          <label>Preview quality</label>
+          <label>Resolution</label>
           <select id="quality">
             <option value="standard">Standard (96³)</option>
             <option value="high">High (128³)</option>
             <option value="ultra" selected>Ultra (160³)</option>
           </select>
+          <div class="ctrl-note">Voxel grid the form is built on — applies to the on-screen mesh and the STL alike.</div>
+        </div>
+
+        <div class="ctrl">
+          <label>Display detail</label>
+          <select id="displayDetail">
+            <option value="fast">Fast (≤ 250k triangles)</option>
+            <option value="balanced" selected>Balanced (≤ 700k triangles)</option>
+            <option value="fine">Fine (≤ 1.6M triangles)</option>
+            <option value="print">Print-exact (draw the STL mesh)</option>
+          </select>
+          <div class="ctrl-note">How many triangles the browser draws. Screen only — the STL always gets the full print-resolution mesh, whatever is chosen here.</div>
         </div>
 
         <div class="ctrl">
@@ -1033,7 +1045,7 @@
     <div id="panelFooter">
       <!-- Hardcoded version is rendered immediately on page load — must match VERSION const in the module script. -->
       <span>
-        <span id="version">v1.32.82</span>
+        <span id="version">v1.32.83</span>
         <button id="versionLogLink" type="button" title="Show version log">log</button>
       </span>
       <span id="costReadout" title="Estimated mass and print cost for the selected material">—</span>
@@ -1100,7 +1112,7 @@ import { STLExporter } from 'three/addons/exporters/STLExporter.js';
 // Keep this in sync with the hardcoded version string in #version
 // in the panel-footer markup below — the HTML uses it before the ES
 // module finishes loading so the footer never shows a stale value.
-const VERSION = "v1.32.82";
+const VERSION = "v1.32.83";
 document.getElementById('version').textContent = VERSION;
 
 // ---------- State ----------
@@ -1151,6 +1163,7 @@ const DEFAULTS = {
   // 'coralline'.
   creatureType: 'coralline',  // v1.32.77 — was 'acantharian'
   colorize: false,    // v1.32.76 — colorize off by default; users can opt in via the Colorize checkbox
+  displayDetail: 'balanced',  // v1.32.83 — on-screen triangle budget (fast | balanced | fine | print). View-only; not in the config codec.
   // Acantharian-specific controls (chunk 2B, v1.30.1):
   acanSpines: 36,        // 6..48   how many spines radiate from the parent core.
                           //         18 (original) → 24 (v1.32.5) → 36 (v1.32.7) so the
@@ -1983,6 +1996,7 @@ for (const axis of ['x', 'y', 'z']) {
 
 function updateRulers() {
   const box = new THREE.Box3().setFromObject(exportGroup);
+  invalidate();
   if (box.isEmpty()) { rulersGroup.visible = false; return; }
   rulersGroup.visible = true;
   const min = box.min.clone(), max = box.max;
@@ -2276,50 +2290,110 @@ for (const evt of ['pointerdown', 'pointerup', 'wheel', 'keydown', 'keyup', 'inp
 }
 document.addEventListener('visibilitychange', () => invalidate(1000));
 
-// Adaptive pixel ratio while orbiting. On hi-DPI displays the canvas
-// has 4× the pixels of its CSS size; if frames are arriving slower
-// than ~30 fps DURING an orbit/zoom/pan, drop to 1× for the rest of
-// the interaction and snap back to full resolution the moment the
-// camera rests. Machines that keep up never see the switch. Once a
-// mesh has proven too heavy the drop is applied at the start of the
-// next interaction too (no warm-up stutter); a new build resets that.
+// Orbit relief (v1.32.82 pixel ratio, v1.32.83 proxy mesh). While the
+// camera is being orbited / zoomed / panned, watch the frame interval;
+// if frames arrive slower than ~30 fps, lighten the load for the rest
+// of the motion and restore full quality the moment the camera rests:
+//   level 1 — render at 1× pixel ratio (hi-DPI displays draw 4× the
+//             pixels of their CSS size);
+//   level 2 — additionally swap the body for a ~120k-triangle proxy of
+//             the same form and texture.
+// Levels escalate one at a time and only while struggling, so a
+// machine that keeps up never sees either. What a mesh needed is
+// remembered and applied from the first frame of the next interaction
+// (no warm-up stutter); a new mesh resets it. Frame intervals are
+// ignored while a build is running — those are slow because the main
+// thread is busy, not because the GPU can't keep up.
 const DPR_FULL = Math.min(window.devicePixelRatio || 1, 2);
 const DPR_FAST = Math.min(DPR_FULL, 1);
+const ORBIT_PROXY_BUDGET = 120000;
 let dprNow = DPR_FULL;
-let orbiting = false, orbitSlowFrames = 0, dprStruggling = false;
-let lastFrameAt = 0, restoreDprAt = 0;
+let orbiting = false, orbitSlowFrames = 0;
+let orbitRelief = 0;        // learned for the current mesh: 0 none · 1 pixel ratio · 2 + proxy
+let orbitReliefOn = 0;      // level applied right now
+let lastFrameAt = 0, restoreAt = 0;
+const orbitProxyGroup = new THREE.Group();   // outside exportGroup: never exported, framed or measured
+scene.add(orbitProxyGroup);
+let orbitProxy = null;      // { mesh, forBody }
+
 function setDpr(v) {
   if (v === dprNow) return;
   dprNow = v;
   renderer.setPixelRatio(v);
   invalidate();
 }
+function dropOrbitProxy() {
+  if (!orbitProxy) return;
+  orbitProxyGroup.remove(orbitProxy.mesh);
+  orbitProxy.mesh.geometry.dispose();
+  if (orbitProxy.mesh.material !== material) orbitProxy.mesh.material.dispose();
+  if (orbitProxy.forBody) orbitProxy.forBody.visible = true;
+  orbitProxy = null;
+  invalidate();
+}
+// Build (once per on-screen mesh) the light stand-in. Returns null when
+// there is nothing to gain — no settled build, or the body is already
+// light.
+function ensureOrbitProxy() {
+  const lb = lastBuildResult;
+  if (!lb || !lb.baseGeom || !lb.bodyMesh) return null;
+  if (orbitProxy && orbitProxy.forBody === lb.bodyMesh) return orbitProxy;
+  dropOrbitProxy();
+  if (lb.bodyMesh.geometry.getIndex().count / 3 <= ORBIT_PROXY_BUDGET * 2) return null;
+  const m = new THREE.Mesh(finishDisplayGeom(lb.baseGeom, lb.eff, ORBIT_PROXY_BUDGET), material);
+  if (state.colorize) applyColorizeMaterial(m, lb.branches);
+  m.visible = false;
+  orbitProxyGroup.add(m);
+  orbitProxy = { mesh: m, forBody: lb.bodyMesh };
+  return orbitProxy;
+}
+function applyOrbitRelief(level) {
+  setDpr(level >= 1 ? DPR_FAST : DPR_FULL);
+  const proxy = level >= 2 ? ensureOrbitProxy() : orbitProxy;
+  if (proxy) {
+    const showProxy = level >= 2;
+    proxy.mesh.visible = showProxy;
+    proxy.forBody.visible = !showProxy;
+    invalidate();
+  }
+  orbitReliefOn = level;
+}
 controls.addEventListener('start', () => {
   orbiting = true;
   orbitSlowFrames = 0;
-  if (dprStruggling) setDpr(DPR_FAST);
+  if (orbitRelief) applyOrbitRelief(orbitRelief);
 });
 controls.addEventListener('end', () => {
   orbiting = false;
-  restoreDprAt = performance.now() + 250;
+  restoreAt = performance.now() + 250;
 });
-function resetDprLearning() { dprStruggling = false; orbitSlowFrames = 0; }
+// A new on-screen mesh: forget what the previous one needed.
+function resetDprLearning() {
+  orbitRelief = 0;
+  orbitSlowFrames = 0;
+  dropOrbitProxy();
+  if (orbitReliefOn) applyOrbitRelief(0);
+}
 
 function tick() {
   const moved = controls.update();
   const now = performance.now();
   if (moved || now < renderDirtyUntil) {
-    if (orbiting && DPR_FAST < DPR_FULL && dprNow === DPR_FULL) {
+    if (orbiting && orbitRelief < 2 && genInFlight === 0) {
       const dtFrame = now - lastFrameAt;
       if (dtFrame > 34 && dtFrame < 1000) orbitSlowFrames++;
       else if (orbitSlowFrames > 0) orbitSlowFrames--;
-      if (orbitSlowFrames >= 4) { dprStruggling = true; setDpr(DPR_FAST); }
+      if (orbitSlowFrames >= 4) {
+        orbitSlowFrames = 0;
+        orbitRelief = (orbitRelief === 0 && DPR_FAST < DPR_FULL) ? 1 : 2;
+        applyOrbitRelief(orbitRelief);
+      }
     }
     lastFrameAt = now;
     renderer.render(scene, camera);
-  } else if (!orbiting && dprNow !== DPR_FULL && now > restoreDprAt) {
-    // Camera at rest: return to full resolution and paint one crisp frame.
-    setDpr(DPR_FULL);
+  } else if (!orbiting && orbitReliefOn && now > restoreAt) {
+    // Camera at rest: full pixel ratio, full display mesh, one crisp frame.
+    applyOrbitRelief(0);
   }
   requestAnimationFrame(tick);
 }
@@ -3943,7 +4017,7 @@ function findOuterHullVertices(geom) {
   return isOuter;
 }
 
-function applyVertexTexture(geom, s, skipFinalNormals = false) {
+function applyVertexTexture(geom, s, skipFinalNormals = false, ampEdgeScale = 1) {
   if (s.texture !== 'organic') return;
   const posAttr = geom.getAttribute('position');
   const nrmAttr = geom.getAttribute('normal');
@@ -3986,7 +4060,11 @@ function applyVertexTexture(geom, s, skipFinalNormals = false) {
   // while staying short enough that adjacent vertices won't fold past
   // each other. Floor at 1.5mm so the texture reads even at coarse
   // preview resolution.
-  const ampOut = Math.max(meanEdge * 1.5, 1.5);
+  // ampEdgeScale (v1.32.83): the display mesh is coarser than the print
+  // mesh, and this clamp depends on edge length — scaling the measured
+  // edge by (print edge / this mesh's edge) makes bumps the same height
+  // on both. 1 for the print mesh, so its output is unchanged.
+  const ampOut = Math.max(meanEdge * ampEdgeScale * 1.5, 1.5);
   // Coral inward-amp cap reads the USER's wall slider (s.userWall),
   // not the SDF-effective wall (s.wall). In hollow mode userWall is
   // undefined and we fall back to s.wall (=== state.wall, same value).
@@ -4211,12 +4289,27 @@ function interiorBridgeSegments(start, end, s, rng, voxel) {
 // the user is currently looking at. Vertex normals are computed on the
 // clone so lighting is correct.
 function makePreviewMesh(geom) {
-  const c = geom.clone();
+  const c = cloneBodyGeom(geom);
   fastComputeNormals(c);
   return new THREE.Mesh(c, material);
 }
 
-async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentToken, onPhase) {
+// v1.32.83: the body pipeline is split in two.
+//   buildBodyBase  — field → marching cubes → weld → connectivity repair
+//                    (→ organic supports). The expensive, morphology-
+//                    defining part. Returns the welded BASE mesh.
+//   finish*Geom    — turn a copy of the base mesh into either the
+//                    on-screen DISPLAY mesh (budgeted triangle count)
+//                    or the PRINT mesh (full subdivision + texture +
+//                    simplify + cleanup — exactly the old tail).
+// One base, two finishes: the browser only ever has to draw the light
+// mesh, and the STL still gets every triangle it always did.
+//
+// onPhase(label, geom, kind): kind is 'iso' for the first full-resolution
+// isosurface, 'repair' for each connectivity-repair step, 'support' for
+// organic-support rebuilds. `geom` is the live base geometry — callers
+// must not mutate it.
+async function buildBodyBase(branches, accents, s, previewVoxels = 96, parentToken, onPhase) {
   // Decorative+structural inner links are computed once up front (seeded
   // RNG, deterministic per state.seed) and passed to every retry. They
   // sit in the same post-carve slot as auto-repair bridges so they
@@ -4254,10 +4347,10 @@ async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentTok
   // ----- Initial body build. Show it as soon as it's ready so the user
   // sees the carved/hollowed isosurface appear in place of the skeleton.
   rebuild();
-  if (!geom) return { mesh: null, triCount: 0, voxel: f.voxel, nComp: 0, bridges: nRepairs };
+  if (!geom) return { geom: null, voxel: f.voxel, nComp: 0, bridges: nRepairs, fieldInfo: f };
   if (onPhase) await onPhase(
     `built isosurface — ${comp.nComp} ${comp.nComp === 1 ? 'piece' : 'pieces'}, checking connectivity…`,
-    makePreviewMesh(geom)
+    geom, 'iso'
   );
 
   // ----- Phase 1: nearest-pair → origin-pulled vein (v1.9.2). Cheap
@@ -4277,10 +4370,10 @@ async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentTok
     for (const seg of segs) bridges.push(seg);
     nRepairs++;
     rebuild();
-    if (!geom) return { mesh: null, triCount: 0, voxel: f.voxel, nComp: 0, bridges: nRepairs, fieldInfo: f };
+    if (!geom) return { geom: null, voxel: f.voxel, nComp: 0, bridges: nRepairs, fieldInfo: f };
     if (onPhase) await onPhase(
       `Phase 1 vein ${attempt+1} added — ${comp.nComp} ${comp.nComp === 1 ? 'piece' : 'pieces'} now`,
-      makePreviewMesh(geom)
+      geom, 'repair'
     );
   }
 
@@ -4332,40 +4425,19 @@ async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentTok
     }
     geom.dispose();
     rebuild();
-    if (!geom) return { mesh: null, triCount: 0, voxel: f.voxel, nComp: 0, bridges: nRepairs, fieldInfo: f };
+    if (!geom) return { geom: null, voxel: f.voxel, nComp: 0, bridges: nRepairs, fieldInfo: f };
     if (onPhase) await onPhase(
       `Phase 2 round ${p2+1}: ${veinsThisRound} snake ${veinsThisRound === 1 ? 'vein' : 'veins'} added — ${comp.nComp} ${comp.nComp === 1 ? 'piece' : 'pieces'} now`,
-      makePreviewMesh(geom)
+      geom, 'repair'
     );
   }
 
   if (comp.nComp > 1) {
     console.warn(`buildBodyMesh: still ${comp.nComp} components after Phase 1 + Phase 2 (seed=${s.seed})`);
   }
-  // v1.32.80 perf: this normal pass used to run unconditionally, but
-  // when subdivision follows (the default: organic texture at any
-  // detail level > off) subdivideMidpoint deletes and recomputes
-  // normals itself — the pass was pure waste. It is still needed by
-  // Phase 3 overhang detection (organic supports) and by the texture/
-  // display path when no subdivision runs.
-  const previewLite = previewVoxels <= 64;
-  let effSubLevels = 0;
-  if (s.texture === 'organic') {
-    effSubLevels = TEXDETAIL_LEVELS[s.textureDetail] || 0;
-    if (previewLite) {
-      effSubLevels = Math.min(effSubLevels, 1);
-    } else if ((SIMPLIFY_TOLS[s.simplify] || 0) >= 0.25 && effSubLevels > 2) {
-      // v1.32.81: Extreme texture detail (×64 subdivision) displaces
-      // octaves at 0.14–0.33mm, but a simplify tolerance ≥ 0.25mm
-      // clusters all of that away immediately afterward — the finest
-      // level was pure compute-then-annihilate. Capping at 2 levels
-      // (×16) keeps every octave the simplify stage can preserve and
-      // cuts the subdivide + texture + weld stages ~4×. Lower simplify
-      // settings still get the full 3 levels.
-      effSubLevels = 2;
-    }
-  }
-  if (s.organicSupports !== 'off' || effSubLevels === 0) fastComputeNormals(geom);
+  // Phase 3 overhang detection reads vertex normals. (The print /
+  // display finishers compute their own normals when they need them.)
+  if (s.organicSupports !== 'off') fastComputeNormals(geom);
 
   // Phase 3 (chunk 3, v1.28.0): organic supports for casting/printing.
   // Detects overhang vertices on the Phase-2-repaired mesh, clusters
@@ -4383,26 +4455,54 @@ async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentTok
         nRepairs += supportPaths.length;
         if (onPhase) await onPhase(
           `Phase 3: routing ${supportPaths.length} organic support tendrils across ${anchors.length} anchors…`,
-          makePreviewMesh(geom)
+          geom, 'support'
         );
         geom.dispose();
         rebuild();
-        if (!geom) return { mesh: null, triCount: 0, voxel: f.voxel, nComp: 0, bridges: nRepairs, fieldInfo: f };
+        if (!geom) return { geom: null, voxel: f.voxel, nComp: 0, bridges: nRepairs, fieldInfo: f };
         fastComputeNormals(geom);
         if (onPhase) await onPhase(
           `Phase 3 complete: ${supportPaths.length} support tendrils added`,
-          makePreviewMesh(geom)
+          geom, 'support'
         );
       }
     }
   }
 
-  // v1.32.79 perf: the 64³ drag preview is a ~300ms transient — the
-  // full-quality settle pass replaces it moments later. Skipping the
-  // export-prep stages (deep subdivision, simplify, shell cleanup)
-  // during that transient makes dragging responsive without changing
-  // the final settled mesh in any way. (previewLite + effSubLevels are
-  // now computed further up, before the post-Phase-2 normal pass.)
+  return { geom, voxel: f.voxel, nComp: comp.nComp, bridges: nRepairs, fieldInfo: f };
+}
+
+// Print-mesh subdivision levels for the texture pass. Extreme texture
+// detail (×64) displaces octaves at 0.14–0.33mm, but a simplify
+// tolerance ≥ 0.25mm clusters all of that away immediately afterward,
+// so it is capped at 2 levels (×16) there (v1.32.81).
+function printSubLevels(s) {
+  if (s.texture !== 'organic') return 0;
+  let lv = TEXDETAIL_LEVELS[s.textureDetail] || 0;
+  if ((SIMPLIFY_TOLS[s.simplify] || 0) >= 0.25 && lv > 2) lv = 2;
+  return lv;
+}
+
+// Position + index copy of a base mesh. Finishers work on a copy so the
+// one base can be finished more than once (display now, print later).
+function cloneBodyGeom(base) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(base.getAttribute('position').array), 3));
+  const ix = base.getIndex().array;
+  g.setIndex(new THREE.BufferAttribute(new ix.constructor(ix), 1));
+  return g;
+}
+
+// PRINT finish — the full-detail mesh that goes into the STL. This is
+// the pre-v1.32.83 tail of buildBodyMesh, unchanged operation for
+// operation: subdivide → texture → simplify → drop shells → manifold
+// weld → smooth. Verified to produce a byte-identical STL.
+function finishPrintGeom(baseGeom, s) {
+  let geom = cloneBodyGeom(baseGeom);
+  const effSubLevels = printSubLevels(s);
+  // With no subdivision the texture pass displaces along the base
+  // mesh's own normals; with subdivision, subdivideMidpoint computes them.
+  if (effSubLevels === 0) fastComputeNormals(geom);
 
   // Subdivide the mesh BEFORE the texture pass (v1.23.0). Decouples
   // texture-mesh density from MC-mesh density, so the user can crank
@@ -4414,11 +4514,10 @@ async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentTok
   // vertex positions along their existing normals so it can't fill
   // negative-space tunnels the way the v1.21.x SDF-domain pass did.
   // No-ops for s.texture === 'smooth'.
-  // v1.32.80: the texture pass's final normal recompute (~6.7M verts)
-  // is skipped when a downstream pass (simplify / manifold weld /
-  // surface smooth) recomputes normals anyway. In previewLite those
-  // passes are skipped, so the texture pass keeps its recompute.
-  const texNormalsRedundant = !previewLite && (
+  // v1.32.80: the texture pass's final normal recompute is skipped when
+  // a downstream pass (simplify / manifold weld / surface smooth)
+  // recomputes normals anyway.
+  const texNormalsRedundant = (
     (SIMPLIFY_TOLS[s.simplify] || 0) > 0 ||
     (MANIFOLDWELD_TOLS[s.manifoldWeld] || 0) > 0 ||
     (SMOOTHSURFACE_PASSES[s.smoothSurface] || 0) > 0);
@@ -4429,7 +4528,7 @@ async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentTok
   // mergeAndFilterDegenerates: merge nearby vertices then drop the
   // degenerate triangles produced by collapse.
   const simplifyTol = SIMPLIFY_TOLS[s.simplify] || 0;
-  if (simplifyTol > 0 && !previewLite) {
+  if (simplifyTol > 0) {
     try {
       const simplified = perfTime('simplify', () => mergeAndFilterDegenerates(geom, simplifyTol));
       geom.dispose();
@@ -4439,19 +4538,17 @@ async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentTok
     }
   }
 
-  // Print-compatibility cleanup pipeline (Chunk 1, v1.26.0). Three
-  // independent post-simplify passes, all default Off so behaviour is
-  // unchanged unless the user opts in. Order matters: drop tiny shells
-  // FIRST so the next two passes don't waste work on geometry that's
-  // about to be discarded; then re-weld near-duplicate boundary
-  // vertices left by simplify; then smooth the surviving topology.
-  // All skipped in the 64³ drag preview (export prep, not morphology).
-  const dropMin = previewLite ? 0 : (DROPSHELLS_THRESHOLDS[s.dropShells] || 0);
+  // Print-compatibility cleanup pipeline (Chunk 1, v1.26.0). Order
+  // matters: drop tiny shells FIRST so the next two passes don't waste
+  // work on geometry that's about to be discarded; then re-weld near-
+  // duplicate boundary vertices left by simplify; then smooth the
+  // surviving topology.
+  const dropMin = DROPSHELLS_THRESHOLDS[s.dropShells] || 0;
   if (dropMin > 0) {
     try { geom = perfTime('dropShells', () => dropTinyShells(geom, dropMin)); }
     catch (e) { console.warn('dropTinyShells failed:', e.message); }
   }
-  const weldTol = previewLite ? 0 : (MANIFOLDWELD_TOLS[s.manifoldWeld] || 0);
+  const weldTol = MANIFOLDWELD_TOLS[s.manifoldWeld] || 0;
   if (weldTol > 0) {
     try {
       const welded = perfTime('manifoldWeld', () => mergeAndFilterDegenerates(geom, weldTol));
@@ -4459,15 +4556,146 @@ async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentTok
       geom = welded;
     } catch (e) { console.warn('manifoldWeld failed:', e.message); }
   }
-  const smoothPasses = previewLite ? 0 : (SMOOTHSURFACE_PASSES[s.smoothSurface] || 0);
+  const smoothPasses = SMOOTHSURFACE_PASSES[s.smoothSurface] || 0;
   if (smoothPasses > 0) {
     try { geom = perfTime('smooth', () => smoothLaplacian(geom, smoothPasses)); }
     catch (e) { console.warn('smoothLaplacian failed:', e.message); }
   }
+  return geom;
+}
 
-  const mesh = new THREE.Mesh(geom, material);
-  const triCount = geom.getIndex().count / 3;
-  return { mesh, triCount, voxel: f.voxel, nComp: comp.nComp, bridges: nRepairs, fieldInfo: f };
+// Mean edge length over a sample of triangles.
+function sampledMeanEdge(geom) {
+  const pos = geom.getAttribute('position').array;
+  const ix = geom.getIndex().array;
+  const step = Math.max(3, Math.floor(ix.length / 9000)) * 3;
+  let sum = 0, n = 0;
+  for (let i = 0; i + 2 < ix.length; i += step) {
+    const a = ix[i] * 3, b = ix[i + 1] * 3, c = ix[i + 2] * 3;
+    const abx = pos[b] - pos[a], aby = pos[b + 1] - pos[a + 1], abz = pos[b + 2] - pos[a + 2];
+    const bcx = pos[c] - pos[b], bcy = pos[c + 1] - pos[b + 1], bcz = pos[c + 2] - pos[b + 2];
+    const cax = pos[a] - pos[c], cay = pos[a + 1] - pos[c + 1], caz = pos[a + 2] - pos[c + 2];
+    sum += Math.sqrt(abx * abx + aby * aby + abz * abz)
+         + Math.sqrt(bcx * bcx + bcy * bcy + bcz * bcz)
+         + Math.sqrt(cax * cax + cay * cay + caz * caz);
+    n += 3;
+  }
+  return n > 0 ? sum / n : 1;
+}
+
+// Vertex-cluster a mesh down to roughly `budget` triangles. A surface of
+// area A crosses about 1.5·A/t² cells of a grid with cell size t, and a
+// triangle mesh with mean edge e has A ≈ 0.433·e²·T — which gives the
+// first tolerance guess; one corrective retry if the result lands more
+// than ~30% off. Consumes (disposes) the input.
+function clusterToBudget(geom, budget) {
+  const tris = geom.getIndex().count / 3;
+  let tol = sampledMeanEdge(geom) * Math.sqrt(1.3 * tris / budget);
+  let out = mergeAndFilterDegenerates(geom, tol);
+  const got = out.getIndex().count / 3;
+  if (got > budget * 1.3 || got < budget * 0.65) {
+    tol *= Math.sqrt(got / budget);
+    out.dispose();
+    out = mergeAndFilterDegenerates(geom, tol);
+  }
+  geom.dispose();
+  return out;
+}
+
+// DISPLAY finish — the mesh the browser actually draws. Same base
+// surface, same texture field (the noise is a function of position, so
+// every bump sits exactly where it does on the print mesh), but sampled
+// only as densely as a screen can show and capped at `budget` triangles:
+//   • subdivision level = the highest (≤ the print level) whose triangle
+//     count stays within 3× the budget, so clustering never has to throw
+//     away more than it keeps;
+//   • texture amplitude is scaled to what the PRINT mesh's edge length
+//     would give (the amplitude clamp is edge-length dependent), so
+//     bumps are the same height at every display level;
+//   • vertex clustering trims the result to the budget if it is over.
+// Shell cleanup, manifold weld and smoothing are print-prep passes with
+// no visible effect at this density and are skipped.
+function finishDisplayGeom(baseGeom, s, budget) {
+  let geom = cloneBodyGeom(baseGeom);
+  const baseTris = geom.getIndex().count / 3;
+  const printLv = printSubLevels(s);
+  let lv = 0;
+  for (let L = Math.min(printLv, 2); L >= 1; L--) {
+    if (baseTris * Math.pow(4, L) <= budget * 3) { lv = L; break; }
+  }
+  if (lv > 0) subdivideMidpoint(geom, lv); else fastComputeNormals(geom);
+  const willCluster = baseTris * Math.pow(4, lv) > budget * 1.25;
+  applyVertexTexture(geom, s, willCluster, 1 / Math.pow(2, printLv - lv));
+  if (willCluster) geom = clusterToBudget(geom, budget);
+  return geom;
+}
+
+// Merge runs of consecutive short capsules (a.end === b.start, matching
+// radius and depth) into single chords of at least `minLen`. Preview
+// only — the real build always rasterizes every capsule. The merged
+// list shares the originals' Vector3s read-only.
+function mergeChainsForPreview(branches, minLen) {
+  const out = [];
+  let cur = null, curLen = 0;
+  for (const b of branches) {
+    const len = b.start.distanceTo(b.end);
+    if (cur && curLen < minLen && len < minLen &&
+        cur.depth === b.depth &&
+        Math.abs(cur.r1 - b.r0) <= 1e-6 * (1 + b.r0) &&
+        cur.end.distanceToSquared(b.start) < 1e-8) {
+      cur.end = b.end;
+      cur.r1 = b.r1;
+      curLen += len;
+      continue;
+    }
+    if (cur) out.push(cur);
+    cur = { start: b.start, end: b.end, r0: b.r0, r1: b.r1, depth: b.depth, parent: b.parent, tangent: b.tangent, wobble: b.wobble || 0 };
+    curLen = len;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+// COARSE preview — a fast, low-resolution stand-in shown within a
+// fraction of a second: the first pass of every build and the whole of
+// a slider-drag preview. No connectivity repair (stray fragments are
+// fine for a preview), and built SOLID: a hollow shell thinner than the
+// coarse voxel would alias into holes, and the outer surface is the
+// same either way. Textured with print-mesh amplitude so the form
+// reads like the finished piece rather than a smooth blob.
+function buildCoarsePreviewGeom(branches, accents, s, voxels) {
+  const solid = { ...s, wall: 0, bodyMode: 'solid' };
+  // Rasterization cost is per-capsule, not per-voxel: thin capsules are
+  // clamped to ~0.8 voxel radius, so each one touches a similar number
+  // of voxels at ANY resolution. A 30k-capsule creature therefore costs
+  // nearly as much at 64³ as at 160³ — unless the chains of sub-voxel
+  // segments (wavy tendrils, corkscrews) are merged into voxel-length
+  // chords first, which the coarse grid could not have resolved anyway.
+  const grid = computeFieldGrid(branches, accents, voxels);
+  const merged = mergeChainsForPreview(branches, grid.voxel * 1.5);
+  const f = buildField(merged, accents, solid, voxels, []);
+  const raw = marchingCubes(f.field, f.nx, f.ny, f.nz, f.ox, f.oy, f.oz, f.voxel, 0);
+  if (raw.getAttribute('position').count === 0) { raw.dispose(); return null; }
+  const geom = fastMergeVertices(raw, 1e-4);
+  raw.dispose();
+  fastComputeNormals(geom);
+  applyVertexTexture(geom, s, false, 0.05);
+  return geom;
+}
+
+// Surface area of an indexed mesh (mm²).
+function meshArea(geom) {
+  const pos = geom.getAttribute('position').array;
+  const ix = geom.getIndex().array;
+  let area = 0;
+  for (let i = 0; i < ix.length; i += 3) {
+    const a = ix[i] * 3, b = ix[i + 1] * 3, c = ix[i + 2] * 3;
+    const abx = pos[b] - pos[a], aby = pos[b + 1] - pos[a + 1], abz = pos[b + 2] - pos[a + 2];
+    const acx = pos[c] - pos[a], acy = pos[c + 1] - pos[a + 1], acz = pos[c + 2] - pos[a + 2];
+    const cx = aby * acz - abz * acy, cy = abz * acx - abx * acz, cz = abx * acy - aby * acx;
+    area += Math.sqrt(cx * cx + cy * cy + cz * cz);
+  }
+  return area * 0.5;
 }
 
 // Union-find on the welded index buffer. Every triangle's three verts
@@ -7211,6 +7439,17 @@ function detectSealedCavities(field, nx, ny, nz, voxel, fill = false) {
   return { nCavities, sealedVoxels, volumeMM3 };
 }
 
+function triCountCheck(triCount, estimated) {
+  if (triCount === 0) return { name: 'tris', pass: false, autoFix: false, label: 'mesh is empty' };
+  const n = estimated
+    ? '≈' + (Math.round(triCount / 10000) * 10000).toLocaleString()
+    : triCount.toLocaleString();
+  const where = estimated ? ' in the print mesh (estimate)' : ' in the print mesh';
+  return triCount < 500000
+    ? { name: 'tris', pass: true,  autoFix: false, label: `${n} triangles${where} — slicer-friendly` }
+    : { name: 'tris', pass: false, severity: 'warn', autoFix: false, label: `${n} triangles${where} — may be slow to slice` };
+}
+
 function analyzePrintability(buildResult, rings, s, branches) {
   const mat = MATERIALS[s.material] || MATERIALS.stainless;
   const voxel = buildResult.voxel;
@@ -7307,13 +7546,10 @@ function analyzePrintability(buildResult, rings, s, branches) {
   // is severity:'warn' (v1.24.7) — high tri count slows the slicer
   // but doesn't actually break printability, so it shouldn't flip
   // the overall report to "Not printable."
-  if (triCount === 0) {
-    checks.push({ name: 'tris', pass: false, autoFix: false, label: 'mesh is empty' });
-  } else if (triCount < 500000) {
-    checks.push({ name: 'tris', pass: true,  autoFix: false, label: `${triCount.toLocaleString()} triangles — slicer-friendly` });
-  } else {
-    checks.push({ name: 'tris', pass: false, severity: 'warn', autoFix: false, label: `${triCount.toLocaleString()} triangles — may be slow to slice` });
-  }
+  // v1.32.83: this is the PRINT mesh's count (what the slicer sees), an
+  // estimate until that mesh has been built — the on-screen mesh is a
+  // lighter stand-in and its count would be misleading here.
+  checks.push(triCountCheck(triCount, !!buildResult.triEstimated));
 
   // 7. Sealed-cavity check (v1.24.6). Reports any interior empty-
   // space pockets that aren't reachable from the bounding-box
@@ -7643,11 +7879,426 @@ function effectiveState(s) {
   };
 }
 
+// ---------- Display detail (v1.32.83) ----------
+// Triangle budgets for the on-screen mesh. 'print' shows the actual
+// print mesh (the pre-v1.32.83 behaviour).
+const DISPLAY_BUDGETS = { fast: 250000, balanced: 700000, fine: 1600000, print: Infinity };
+const COARSE_VOXELS = 64;
+function displayDetailKey() {
+  return Object.prototype.hasOwnProperty.call(DISPLAY_BUDGETS, state.displayDetail) ? state.displayDetail : 'balanced';
+}
+// Budget for display-finished meshes (interim passes use this even in
+// 'print' mode, where only the final mesh is the print mesh).
+function displayBudget() {
+  const k = displayDetailKey();
+  return k === 'print' ? DISPLAY_BUDGETS.balanced : DISPLAY_BUDGETS[k];
+}
+function fmtTris(n) {
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+  if (n >= 1e4) return Math.round(n / 1e3) + 'k';
+  return String(n | 0);
+}
+
+// Colorize mode (v1.32.67): tint a mesh by morphology part-type for
+// visualization. Uses a fresh MeshPhysicalMaterial (not a clone of the
+// metal preset) so the colors read as colors, with a clearcoat layer
+// for a wet/lacquered sheen (v1.32.72). The shared metal material is
+// untouched.
+function applyColorizeMaterial(mesh, branches) {
+  const old = mesh.material;
+  mesh.material = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    vertexColors: true,
+    metalness: 0.35,
+    roughness: 0.22,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.05,
+    flatShading: false,
+  });
+  if (old && old !== material) old.dispose();
+  colorizeMesh(mesh, branches);
+  mesh.userData.colorized = true;
+}
+function removeColorizeMaterial(mesh) {
+  const old = mesh.material;
+  mesh.material = material;
+  if (old && old !== material) old.dispose();
+  mesh.geometry.deleteAttribute('color');
+  mesh.userData.colorized = false;
+}
+
+// Put `mesh` (+ rings) on screen, replacing whatever body/preview was
+// there. If `mesh` is already in the scene it is kept in place (no
+// re-upload). The body is always the first child of exportGroup so the
+// STL writes body triangles before ring triangles, as it always has.
+function presentBody(mesh, rings, branches) {
+  for (let i = exportGroup.children.length - 1; i >= 0; i--) {
+    const m = exportGroup.children[i];
+    if (m === mesh) continue;
+    exportGroup.remove(m);
+    if (m.geometry) m.geometry.dispose();
+  }
+  if (mesh) {
+    mesh.visible = true;
+    if (mesh.parent !== exportGroup) exportGroup.add(mesh);
+    if (state.colorize && !mesh.userData.colorized) applyColorizeMaterial(mesh, branches);
+    else if (!state.colorize && mesh.userData.colorized) removeColorizeMaterial(mesh);
+  }
+  addRingMeshes(rings);
+  invalidate();
+}
+
+// Estimated triangle count of the print mesh, before it has been built.
+// Subdivision multiplies the base count by 4 per level; vertex-cluster
+// simplify at tolerance t can keep at most ~K·area/t² triangles. The
+// two limits blend harmonically (when the subdivided edges are already
+// longer than t the clustering removes little; when they are much
+// shorter the area cap dominates). K = 4.6 fits real builds of all four
+// creatures to within 4%.
+const PRINT_TRI_K = 4.6;
+function estimatePrintTris(baseGeom, s) {
+  let tris = (baseGeom.getIndex().count / 3) * Math.pow(4, printSubLevels(s));
+  const tol = SIMPLIFY_TOLS[s.simplify] || 0;
+  if (tol > 0 && tris > 0) {
+    const cap = PRINT_TRI_K * meshArea(baseGeom) / (tol * tol);
+    tris = 1 / (1 / tris + 1 / cap);
+  }
+  return Math.round(tris);
+}
+
+// Record a freshly built print mesh on a build result: the printability
+// report's triangle line switches from estimate to exact, and the
+// status line shows the real STL size.
+function setPrintMesh(lb, mesh) {
+  lb.printMesh = mesh;
+  if (lb.report) {
+    const exact = mesh.geometry.getIndex().count / 3;
+    const i = lb.report.checks.findIndex(c => c.name === 'tris');
+    if (i >= 0) lb.report.checks[i] = triCountCheck(exact, false);
+    if (lb === lastBuildResult) displayPrintReport(lb.report, lb.fixCount || 0);
+  }
+  if (lb === lastBuildResult) refreshStatusLine();
+}
+
+function refreshStatusLine() {
+  const lb = lastBuildResult;
+  if (!lb) return;
+  const shown = lb.bodyMesh ? lb.bodyMesh.geometry.getIndex().count / 3 : 0;
+  let stl;
+  if (lb.printMesh) {
+    stl = lb.printMesh === lb.bodyMesh ? ' (the print mesh)' : ` · STL ${fmtTris(lb.printMesh.geometry.getIndex().count / 3)}`;
+  } else {
+    stl = lb.baseGeom ? ` · STL ≈${fmtTris(estimatePrintTris(lb.baseGeom, lb.eff))}` : '';
+  }
+  const warn = lb.nComp > 1 ? ` · ⚠ ${lb.nComp} shells` : '';
+  const ringTag = lb.rings.length ? ` · ${lb.rings.length} rings` : '';
+  setStatus(`seed ${state.seed} · ${fmtTris(shown)} tris on screen${stl}${ringTag}${warn}`);
+}
+
+// ---------- Print-mesh worker (v1.32.83) ----------
+// The print mesh (full subdivision → texture → simplify → cleanup) is
+// only needed for the STL, so it is built on a background thread after
+// the on-screen mesh has settled: the page stays fully interactive, and
+// by the time the STL button is pressed the mesh is usually ready.
+//
+// The worker is assembled at runtime from the SOURCE TEXT OF THE VERY
+// FUNCTIONS THIS PAGE RUNS (Function.prototype.toString), plus the
+// handful of constants they read and a ~15-line stand-in for the two
+// three.js classes they touch. There is no second copy of the pipeline
+// to drift out of sync: worker and main thread execute the same code
+// and produce byte-identical meshes. If a worker can't be created (or
+// ever fails), everything falls back to building on the main thread.
+const WORKER_THREE_SHIM = `
+const THREE = {
+  BufferAttribute: class {
+    constructor(array, itemSize) { this.array = array; this.itemSize = itemSize; this.count = array.length / itemSize; this.needsUpdate = false; }
+  },
+  BufferGeometry: class {
+    constructor() { this.attributes = {}; this.index = null; }
+    setAttribute(n, a) { this.attributes[n] = a; return this; }
+    getAttribute(n) { return this.attributes[n]; }
+    deleteAttribute(n) { delete this.attributes[n]; return this; }
+    setIndex(a) { this.index = a; return this; }
+    getIndex() { return this.index; }
+    dispose() {}
+  },
+};`;
+
+function printWorkerSource() {
+  const consts = {
+    TEXDETAIL_LEVELS, SIMPLIFY_TOLS, MANIFOLDWELD_TOLS, SMOOTHSURFACE_PASSES,
+    DROPSHELLS_THRESHOLDS, MATERIALS, TX_GRAD3,
+    REGION_SMOOTH, REGION_ROMANESCO, REGION_CORAL,
+  };
+  const fns = [
+    mulberry32, makeNoise3D, getTextureNoise, classifyRegion, findOuterHullVertices,
+    applyVertexTexture, subdivideMidpoint, fastMergeVertices, fastComputeNormals,
+    mergeAndFilterDegenerates, countComponents, dropTinyShells, smoothLaplacian,
+    printSubLevels, cloneBodyGeom, finishPrintGeom,
+    perfReset, perfTime, perfSummary,
+  ];
+  return [
+    '"use strict";',
+    WORKER_THREE_SHIM,
+    ...Object.keys(consts).map(k => `const ${k} = ${JSON.stringify(consts[k])};`),
+    'let _txNoise = null, _txNoiseSeed = NaN;',
+    'const PERF = { t: Object.create(null), n: Object.create(null) };',
+    ...fns.map(f => f.toString()),
+    `self.onmessage = (ev) => {
+      const { id, positions, index, s } = ev.data;
+      try {
+        const t0 = performance.now();
+        perfReset();
+        const base = new THREE.BufferGeometry();
+        base.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        base.setIndex(new THREE.BufferAttribute(index, 1));
+        const g = finishPrintGeom(base, s);
+        const pos = g.getAttribute('position').array;
+        const nrmAttr = g.getAttribute('normal');
+        const nrm = nrmAttr ? nrmAttr.array : null;
+        const idx = g.getIndex().array;
+        const transfer = [pos.buffer, idx.buffer];
+        if (nrm) transfer.push(nrm.buffer);
+        self.postMessage({ id, positions: pos, normals: nrm, index: idx, ms: performance.now() - t0, perf: perfSummary() }, transfer);
+      } catch (e) {
+        self.postMessage({ id, error: String((e && e.message) || e) });
+      }
+    };`,
+  ].join('\n');
+}
+
+let printWorker = null;
+let printWorkerBroken = false;
+let printJobSeq = 0;
+let printJobAbort = null;     // resolves the in-flight job's promise as "not done"
+
+function killPrintWorker() {
+  if (printWorker) { try { printWorker.terminate(); } catch (_) {} }
+  printWorker = null;
+}
+
+// A new build supersedes any print job in flight: terminating the
+// worker frees its core immediately (a fresh one is created on demand).
+function cancelPrintPrep() {
+  if (printJobAbort) {
+    const abort = printJobAbort;
+    printJobAbort = null;
+    killPrintWorker();
+    abort();
+  }
+}
+
+// Start building `lb`'s print mesh on the worker. Sets lb.printJob to a
+// promise that resolves true when lb.printMesh has been set, false if
+// the job was cancelled or the worker is unavailable.
+function startPrintPrep(lb) {
+  if (!lb || !lb.baseGeom || lb.printMesh || lb.printJob || printWorkerBroken) return;
+  if (!printWorker) {
+    try {
+      const url = URL.createObjectURL(new Blob([printWorkerSource()], { type: 'text/javascript' }));
+      printWorker = new Worker(url);
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    } catch (e) {
+      console.warn('print worker unavailable — the print mesh will be built on the main thread:', e.message);
+      printWorkerBroken = true;
+      return;
+    }
+  }
+  const w = printWorker;
+  const id = ++printJobSeq;
+  // Copies: the base stays on this thread for the display finisher.
+  const positions = new Float32Array(lb.baseGeom.getAttribute('position').array);
+  const srcIdx = lb.baseGeom.getIndex().array;
+  const index = new srcIdx.constructor(srcIdx);
+  lb.printJob = new Promise((resolve) => {
+    const finish = (ok) => {
+      w.removeEventListener('message', onMsg);
+      w.removeEventListener('error', onErr);
+      if (printJobAbort === abort) printJobAbort = null;
+      lb.printJob = null;
+      resolve(ok);
+    };
+    const abort = () => finish(false);
+    const fail = (why) => {
+      console.warn('print worker failed — falling back to the main thread:', why);
+      printWorkerBroken = true;
+      killPrintWorker();
+      finish(false);
+    };
+    const onMsg = (ev) => {
+      const d = ev.data;
+      if (!d || d.id !== id) return;
+      if (d.error) return fail(d.error);
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(d.positions, 3));
+      if (d.normals) g.setAttribute('normal', new THREE.BufferAttribute(d.normals, 3));
+      g.setIndex(new THREE.BufferAttribute(d.index, 1));
+      console.log(`print mesh: ${d.index.length / 3} tris built off-thread in ${d.ms | 0}ms (${d.perf})`);
+      if (!lb.printMesh) setPrintMesh(lb, new THREE.Mesh(g, material));
+      finish(true);
+    };
+    const onErr = (e) => fail((e && e.message) || 'worker error');
+    printJobAbort = abort;
+    w.addEventListener('message', onMsg);
+    w.addEventListener('error', onErr);
+    w.postMessage({ id, positions, index, s: lb.eff }, [positions.buffer, index.buffer]);
+  });
+}
+
+// Make sure `lb` has its print mesh: wait for (or start) the worker job;
+// if no worker is available, build it right here.
+async function ensurePrintMesh(lb) {
+  if (lb.printMesh) return;
+  if (!lb.printJob) startPrintPrep(lb);
+  if (lb.printJob) await lb.printJob;
+  if (lb.printMesh) return;
+  const tP = performance.now();
+  const g = finishPrintGeom(lb.baseGeom, lb.eff);
+  console.log(`print mesh: ${g.getIndex().count / 3} tris built on the main thread in ${(performance.now() - tP) | 0}ms`);
+  if (!lb.printMesh) setPrintMesh(lb, new THREE.Mesh(g, material));
+}
+
+// Apply the current Display detail to the settled build. 'print' needs
+// the print mesh first (off-thread if possible).
+async function applyDisplayDetail() {
+  const lb = lastBuildResult;
+  if (!lb || !lb.baseGeom) return;
+  if (displayDetailKey() === 'print') {
+    await ensurePrintMesh(lb);
+    if (lastBuildResult !== lb) return;      // superseded while waiting
+  }
+  rebuildDisplayMesh();
+}
+
+// ---------- Fast binary STL writer (v1.32.83) ----------
+// Byte-for-byte the output of three r160's STLExporter in binary mode —
+// 80 zero bytes, uint32 triangle count, then per triangle a face normal,
+// three vertices (float32 LE) and a zero uint16 — but written through
+// typed arrays instead of a Vector3 method call and a DataView store per
+// number. Every arithmetic step mirrors the exporter (matrixWorld
+// transform, cross product, the double normalize), so the files are
+// identical; it is simply ~10× faster on multi-million-triangle meshes.
+function writeBinarySTL(meshes) {
+  let triangles = 0;
+  for (const m of meshes) {
+    const g = m.geometry;
+    triangles += g.index !== null ? g.index.count / 3 : g.getAttribute('position').count / 3;
+  }
+  const buffer = new ArrayBuffer(triangles * 50 + 84);
+  const dv = new DataView(buffer);
+  dv.setUint32(80, triangles, true);
+  const out = new Uint8Array(buffer);
+  const rec = new Float32Array(12);                // normal + 3 vertices
+  const recBytes = new Uint8Array(rec.buffer);     // little-endian platforms only (checked by caller)
+  let offset = 84;
+  for (const m of meshes) {
+    const pos = m.geometry.getAttribute('position').array;
+    const idx = m.geometry.index !== null ? m.geometry.index.array : null;
+    const e = m.matrixWorld.elements;
+    const e0 = e[0], e1 = e[1], e2 = e[2], e3 = e[3], e4 = e[4], e5 = e[5], e6 = e[6], e7 = e[7];
+    const e8 = e[8], e9 = e[9], e10 = e[10], e11 = e[11], e12 = e[12], e13 = e[13], e14 = e[14], e15 = e[15];
+    const n = idx ? idx.length : pos.length / 3;
+    for (let j = 0; j < n; j += 3) {
+      const a = (idx ? idx[j] : j) * 3, b = (idx ? idx[j + 1] : j + 1) * 3, c = (idx ? idx[j + 2] : j + 2) * 3;
+      let x = pos[a], y = pos[a + 1], z = pos[a + 2];
+      let w = 1 / (e3 * x + e7 * y + e11 * z + e15);
+      const ax = (e0 * x + e4 * y + e8 * z + e12) * w;
+      const ay = (e1 * x + e5 * y + e9 * z + e13) * w;
+      const az = (e2 * x + e6 * y + e10 * z + e14) * w;
+      x = pos[b]; y = pos[b + 1]; z = pos[b + 2];
+      w = 1 / (e3 * x + e7 * y + e11 * z + e15);
+      const bx = (e0 * x + e4 * y + e8 * z + e12) * w;
+      const by = (e1 * x + e5 * y + e9 * z + e13) * w;
+      const bz = (e2 * x + e6 * y + e10 * z + e14) * w;
+      x = pos[c]; y = pos[c + 1]; z = pos[c + 2];
+      w = 1 / (e3 * x + e7 * y + e11 * z + e15);
+      const cx = (e0 * x + e4 * y + e8 * z + e12) * w;
+      const cy = (e1 * x + e5 * y + e9 * z + e13) * w;
+      const cz = (e2 * x + e6 * y + e10 * z + e14) * w;
+      // cb = C - B; ab = A - B; cb.cross(ab).normalize(); normal.copy(cb).normalize()
+      const cbx = cx - bx, cby = cy - by, cbz = cz - bz;
+      const abx = ax - bx, aby = ay - by, abz = az - bz;
+      let nx = cby * abz - cbz * aby;
+      let ny = cbz * abx - cbx * abz;
+      let nz = cbx * aby - cby * abx;
+      let inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+      nx *= inv; ny *= inv; nz *= inv;
+      inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+      nx *= inv; ny *= inv; nz *= inv;
+      rec[0] = nx; rec[1] = ny; rec[2] = nz;
+      rec[3] = ax; rec[4] = ay; rec[5] = az;
+      rec[6] = bx; rec[7] = by; rec[8] = bz;
+      rec[9] = cx; rec[10] = cy; rec[11] = cz;
+      out.set(recBytes, offset);
+      offset += 50;                                // 48 bytes + zero uint16 (buffer is zero-filled)
+    }
+  }
+  return buffer;
+}
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+// Re-finish the on-screen mesh from the cached base (Display detail
+// changed). No field, no marching cubes, no repair — just the tail.
+function rebuildDisplayMesh() {
+  const lb = lastBuildResult;
+  if (!lb || !lb.baseGeom) return false;
+  const detail = displayDetailKey();
+  const old = lb.bodyMesh;
+  let mesh;
+  if (detail === 'print') {
+    // applyDisplayDetail() normally has the worker build this first;
+    // building here is the no-worker fallback.
+    if (!lb.printMesh) setPrintMesh(lb, new THREE.Mesh(finishPrintGeom(lb.baseGeom, lb.eff), material));
+    mesh = lb.printMesh;
+  } else {
+    mesh = new THREE.Mesh(finishDisplayGeom(lb.baseGeom, lb.eff, DISPLAY_BUDGETS[detail]), material);
+  }
+  if (mesh !== old) {
+    const kids = exportGroup.children;
+    const slot = kids.indexOf(old);
+    if (old) {
+      exportGroup.remove(old);
+      // dispose() only releases GPU buffers; a cached print mesh keeps
+      // its arrays and can be exported or shown again.
+      old.geometry.dispose();
+      if (old.userData.colorized) removeColorizeMaterial(old);
+    }
+    exportGroup.add(mesh);
+    if (slot >= 0) { kids.splice(kids.indexOf(mesh), 1); kids.splice(slot, 0, mesh); }
+    if (state.colorize) applyColorizeMaterial(mesh, lb.branches);
+    lb.bodyMesh = mesh;
+  }
+  resetDprLearning();
+  refreshStatusLine();
+  invalidate();
+  return true;
+}
+
+// Builds in flight (drag previews included) — downloadSTL waits for 0.
+let genInFlight = 0;
+function isBuildPending() { return genInFlight > 0 || fastScheduled || !!fullTimer; }
+
 async function generate(previewVoxels = 96) {
+  genInFlight++;
+  try { await generateInner(previewVoxels); }
+  finally { genInFlight--; }
+}
+
+// v1.32.83: generate() builds and shows the creature in passes.
+//   Pass 1  coarse form       64³, solid, no repair          ~0.1–0.3 s
+//   Pass 2  full-res surface  the first real isosurface, display-finished
+//   Pass 3  final display     after connectivity repair (often identical
+//                             to pass 2's mesh, in which case it is reused)
+//   then    print mesh        full subdivision/texture/simplify — built
+//                             for the STL, never sent to the GPU unless
+//                             Display detail is "Print-exact"
+// A slider drag (previewVoxels ≤ 64) stops after pass 1.
+async function generateInner(previewVoxels) {
   const myToken = ++genToken;
+  const dragPreview = previewVoxels <= 64;
   setBusy(true);
-  showProgress(true, previewVoxels < 96 ? `generating @ ${previewVoxels}³…` : 'building structure…');
-  setStatus(previewVoxels < 96 ? `generating @ ${previewVoxels}³…` : 'generating…');
+  showProgress(true, dragPreview ? 'previewing…' : 'building structure…');
+  setStatus(dragPreview ? 'previewing…' : 'generating…');
   await yieldFrame();
   if (myToken !== genToken) return;
 
@@ -7655,36 +8306,47 @@ async function generate(previewVoxels = 96) {
   // call sees a consistent view, even if the user toggles mode mid-build.
   const eff = effectiveState(state);
 
+  // Whatever was built before no longer matches the state being built
+  // — and neither does any print mesh still being prepared for it.
+  lastBuildResult = null;
+  cancelPrintPrep();
+  resetDprLearning();
+
   const t0 = performance.now();
   perfReset();
   const { branches: rawBranches, accents: rawAccents } = perfTime('structure', () => generateStructure(eff));
   scaleStructureToSize(rawBranches, rawAccents, eff.size);
   const { branches, accents } = applySymmetry(rawBranches, rawAccents, eff);
 
-  // Phase 0 (Chunk B / v1.15.0): show the structural skeleton in the
-  // canvas before the SDF rasterization runs. Gives the user something
-  // visible to anchor on while the field builds, and reveals the
-  // branching structure that gets thickened into the body.
-  setProgress(`rasterizing ${branches.length} branches into the SDF…`);
-  clearExport();
-  exportGroup.add(buildSkeletonMesh(branches));
-  await yieldFrame();
-  if (myToken !== genToken) return;
+  // Rings depend only on the branch graph and their own RNG stream, so
+  // they can ride along with every pass.
+  const ringRng = mulberry32((eff.seed >>> 0) ^ 0x7a5529c1);
+  const rawRings = generateRings(rawBranches, eff, ringRng);
+  const rings = symmetrizeRings(rawRings, eff);
 
-  setProgress('marching cubes…');
-  await yieldFrame();
-  if (myToken !== genToken) return;
-
-  // onPhase callback drives the in-canvas live preview. Each call swaps
-  // the previous in-progress mesh out and the new one in, then yields a
-  // frame so the user actually sees the change.
-  const onPhase = async (label, previewMesh) => {
-    if (myToken !== genToken) { previewMesh.geometry.dispose(); return; }
-    setProgress(label);
+  // ----- Pass 1: coarse form. Replaces the previous creature directly
+  // (no blank canvas, no wireframe flash) within a fraction of a second.
+  setProgress(`shaping ${branches.length} branches…`);
+  const coarseGeom = perfTime('coarse', () =>
+    buildCoarsePreviewGeom(branches, accents, eff, dragPreview ? previewVoxels : COARSE_VOXELS));
+  if (coarseGeom) {
+    presentBody(new THREE.Mesh(coarseGeom, material), rings, branches);
+  } else {
     clearExport();
-    exportGroup.add(previewMesh);
-    await yieldFrame();
-  };
+  }
+  updateRulers();
+  frameCamera();
+  if (dragPreview) {
+    console.log(`preview: seed=${state.seed} ${coarseGeom ? coarseGeom.getIndex().count / 3 : 0}tri @${previewVoxels}³ ${(performance.now() - t0) | 0}ms`);
+    setStatus(`seed ${state.seed} · preview`);
+    if (myToken === genToken && !fastScheduled && !fullTimer) {
+      setBusy(false);
+      showProgress(false);
+    }
+    return;
+  }
+  await yieldFrame();
+  if (myToken !== genToken) return;
 
   // v1.32.82 perf: apply the wall auto-fix BEFORE the first build.
   // The only auto-fixable checks ('wall' and 'resolution') depend on
@@ -7698,9 +8360,8 @@ async function generate(previewVoxels = 96) {
   // single generate. Running the same analyze → applyAutoFix code on
   // the pre-computed voxel size gives the identical fixed wall, so the
   // one build below produces exactly the mesh the second build used to.
-  // (Skipped on the 64³ drag preview, as the loop always was.)
   let preFixCount = 0;
-  if (previewVoxels > 64) {
+  {
     const grid = computeFieldGrid(branches, accents, previewVoxels);
     const preReport = analyzePrintability({ voxel: grid.voxel, nComp: 1, triCount: 0 }, [], eff, branches);
     const preFixes = applyAutoFix(eff, preReport.checks, grid.voxel);
@@ -7716,105 +8377,122 @@ async function generate(previewVoxels = 96) {
     }
   }
 
-  let result = await buildBodyMesh(branches, accents, eff, previewVoxels, myToken, onPhase);
-  if (myToken !== genToken) return;
-  if (!result) return;
-  let { mesh, triCount, voxel, nComp, bridges } = result;
-
-  // Rings (independent of wall thickness — same across auto-fix iterations).
-  setProgress('rings & accents…');
-  await yieldFrame();
-  if (myToken !== genToken) return;
-  const ringRng = mulberry32((eff.seed >>> 0) ^ 0x7a5529c1);
-  const rawRings = generateRings(rawBranches, eff, ringRng);
-  const rings = symmetrizeRings(rawRings, eff);
-
-  // Printability analysis + auto-fix loop (Chunk C / v1.13.0). Inspects the
-  // built mesh against the active material's print rules and the connectivity
-  // result; if any auto-fixable issue is found, applies the fix to state,
-  // rebuilds, and re-analyzes. Up to 3 iterations. Loop exits as soon as
-  // every check passes or no further fix is possible.
-  // In cast/solid modes (eff !== state, eff.wall = 0), applyAutoFix will
-  // early-return since its first check is `if (state.wall <= 0) return`,
-  // so no rebuild occurs and the slider is correctly left alone.
-  // v1.32.79 perf: skip the printability analysis + auto-fix rebuild
-  // loop on the 64³ drag preview — each auto-fix iteration is a FULL
-  // field+MC+texture rebuild, and the settle pass redoes the analysis
-  // (and any fixes) on the real-quality mesh moments later. The print
-  // report panel keeps showing the last settled result during a drag.
-  if (previewVoxels > 64) {
-    setProgress('printability check…');
-    await yieldFrame();
+  // ----- Pass 2: full-resolution base. The first isosurface is run
+  // through the display finisher and shown straight away — visually it
+  // is already the finished piece, minus a few repair veins — while
+  // connectivity repair carries on behind it (progress text only; no
+  // mesh swap per repair step).
+  const budget = displayBudget();
+  let isoShown = null;          // { geom, mesh } of the interim display mesh
+  const onPhase = async (label, geom, kind) => {
     if (myToken !== genToken) return;
-    let report = perfTime('analyze', () => analyzePrintability(result, rings, eff, branches));
-    let fixCount = preFixCount;
-    const MAX_FIX = 3;
-    while (!report.pass && fixCount < MAX_FIX) {
-      const fixes = applyAutoFix(eff, report.checks, voxel);
-      if (fixes.length === 0) break;  // nothing further is auto-fixable
-      // Auto-fix only mutates state.wall in hollow mode (where eff === state);
-      // in cast/solid modes the function early-returns, so eff.wall stays 0.
-      // Sync the wall slider so the user sees their adjusted value.
-      if (bindings.wall && state.bodyMode === 'hollow') {
-        bindings.wall.el.value = String(state.wall.toFixed(1));
-        bindings.wall.update();
-      }
-      setProgress(`auto-fix #${fixCount+1}: ${fixes.join(', ')}…`);
-      await yieldFrame();
-      if (myToken !== genToken) return;
-      const reb = await buildBodyMesh(branches, accents, eff, previewVoxels, myToken, onPhase);
-      if (myToken !== genToken) return;
-      if (!reb) return;
-      result = reb;
-      ({ mesh, triCount, voxel, nComp, bridges } = reb);
-      fixCount++;
-      report = analyzePrintability(reb, rings, eff, branches);
+    setProgress(label);
+    if (kind === 'iso' && geom) {
+      const m = new THREE.Mesh(perfTime('display', () => finishDisplayGeom(geom, eff, budget)), material);
+      presentBody(m, rings, branches);
+      isoShown = { geom, mesh: m };
     }
-    displayPrintReport(report, fixCount);
-  }
-
-  // Mesh is ready — only NOW swap out the previous render. The user sees
-  // the previous sculpture the whole time the new one is computing,
-  // rather than a brief blank canvas.
-  clearExport();
-  // Colorize mode (v1.32.67): tint mesh by morphology part-type
-  // for visualization. Uses a fresh MeshPhysicalMaterial (not a
-  // clone of the metal preset) so the colors read as colors, with
-  // a clearcoat layer for a wet/lacquered reflective sheen on top
-  // (v1.32.72). The selected metal material is untouched, so STL
-  // export still uses the metallic preset.
-  if (mesh && state.colorize) {
-    mesh.material = new THREE.MeshPhysicalMaterial({
-      color: 0xffffff,
-      vertexColors: true,
-      metalness: 0.35,
-      roughness: 0.22,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.05,
-      flatShading: false,
-    });
-    colorizeMesh(mesh, branches);
-  }
-  if (mesh) exportGroup.add(mesh);
-  addRingMeshes(rings);
-
-  // Cache the build result so downloadSTL can run its safety check
-  // against the actual built field, and so the export-time pipeline
-  // can serialize this exact mesh (no recomputation, no divergence).
-  // Stash effective wall + negStyle (v1.24.0) so export safety checks
-  // see what was actually built, not the user's pre-mode state.
-  lastBuildResult = {
-    fieldInfo: result.fieldInfo, voxel: result.voxel, branches, rings,
-    effWall: eff.wall, effNegStyle: eff.negStyle,
-    // v1.32.75: keep a ref to the body mesh so the Colorize toggle
-    // can re-tint in place instead of forcing a full regenerate().
-    bodyMesh: mesh,
+    await yieldFrame();
   };
 
-  // Mass + cost readout. Body volume comes from the preview mesh via the
-  // divergence trick; ring volumes via exact torus formula. Preview uses
-  // the 96³ (or 64³ during drag) field so numbers are approximate —
-  // within a few percent on typical sculptures.
+  setProgress(`rasterizing ${branches.length} branches into the SDF…`);
+  await yieldFrame();
+  if (myToken !== genToken) return;
+  let base = await buildBodyBase(branches, accents, eff, previewVoxels, myToken, onPhase);
+  if (myToken !== genToken) return;
+  if (!base) return;
+
+  // Printability analysis + auto-fix loop (Chunk C / v1.13.0). Works on
+  // the base (connectivity, voxel size, field); the triangle line is an
+  // estimate of the print mesh until that mesh exists. The wall fix was
+  // already applied above, so this loop only iterates in the rare case
+  // the slider-rounding path leaves the wall a hair under target.
+  setProgress('printability check…');
+  await yieldFrame();
+  if (myToken !== genToken) return;
+  const reportInput = (b) => ({
+    voxel: b.voxel, nComp: b.nComp, fieldInfo: b.fieldInfo,
+    triCount: b.geom ? estimatePrintTris(b.geom, eff) : 0, triEstimated: true,
+  });
+  let report = perfTime('analyze', () => analyzePrintability(reportInput(base), rings, eff, branches));
+  let fixCount = preFixCount;
+  const MAX_FIX = 3;
+  while (!report.pass && fixCount < MAX_FIX) {
+    const fixes = applyAutoFix(eff, report.checks, base.voxel);
+    if (fixes.length === 0) break;  // nothing further is auto-fixable
+    // Auto-fix only mutates state.wall in hollow mode (where eff === state);
+    // in cast/solid modes the function early-returns, so eff.wall stays 0.
+    // Sync the wall slider so the user sees their adjusted value.
+    if (bindings.wall && state.bodyMode === 'hollow') {
+      bindings.wall.el.value = String(state.wall.toFixed(1));
+      bindings.wall.update();
+    }
+    setProgress(`auto-fix #${fixCount+1}: ${fixes.join(', ')}…`);
+    await yieldFrame();
+    if (myToken !== genToken) return;
+    isoShown = null;
+    const reb = await buildBodyBase(branches, accents, eff, previewVoxels, myToken, onPhase);
+    if (myToken !== genToken) return;
+    if (!reb) return;
+    base = reb;
+    fixCount++;
+    report = analyzePrintability(reportInput(base), rings, eff, branches);
+  }
+  displayPrintReport(report, fixCount);
+
+  // ----- Pass 3: the final on-screen mesh. (Even in "Print-exact" mode
+  // this is the display-finished mesh first; the print mesh arrives
+  // from the worker moments later and is swapped in.)
+  const detail = displayDetailKey();
+  let mesh = null;
+  if (base.geom) {
+    if (isoShown && isoShown.geom === base.geom) {
+      // No repair touched the base after pass 2 — its display mesh IS
+      // the final one, already on screen.
+      mesh = isoShown.mesh;
+    } else {
+      setProgress('surface detail…');
+      await yieldFrame();
+      if (myToken !== genToken) return;
+      mesh = new THREE.Mesh(perfTime('display', () => finishDisplayGeom(base.geom, eff, budget)), material);
+    }
+  }
+  presentBody(mesh, rings, branches);
+
+  // Cache the build so (a) downloadSTL can finish the PRINT mesh from
+  // the same base and run its safety checks against the built field,
+  // (b) Display detail / Colorize can re-finish or re-tint in place.
+  // `eff` is copied: the print mesh must be finished with exactly the
+  // state this base was built from (including any auto-fixed wall).
+  lastBuildResult = {
+    token: myToken,
+    fieldInfo: base.fieldInfo, voxel: base.voxel, branches, rings,
+    effWall: eff.wall, effNegStyle: eff.negStyle,
+    bodyMesh: mesh,
+    baseGeom: base.geom,
+    eff: { ...eff },
+    printMesh: null,
+    report, fixCount,
+    nComp: base.nComp, bridges: base.bridges,
+  };
+  // Print mesh: prepared on the worker once the design has sat still
+  // for a moment (rapid successive edits never start jobs that would
+  // only be thrown away). "Print-exact" display wants it right now.
+  {
+    const lb = lastBuildResult;
+    if (lb.baseGeom) {
+      if (detail === 'print') {
+        applyDisplayDetail();
+      } else {
+        setTimeout(() => { if (lastBuildResult === lb) startPrintPrep(lb); }, 900);
+      }
+    }
+  }
+
+  // Mass + cost readout. Body volume comes from the on-screen mesh via
+  // the divergence trick; ring volumes via exact torus formula. The
+  // display mesh carries the same form and texture as the print mesh,
+  // so the numbers are approximate — within a few percent.
   const bodyVol = mesh ? meshVolume(mesh.geometry) : 0;
   let ringVol = 0;
   for (const r of rings) ringVol += torusVolume(r.innerR + r.tubeR, r.tubeR);
@@ -7830,16 +8508,15 @@ async function generate(previewVoxels = 96) {
 
   const dt = (performance.now() - t0) | 0;
   frameCamera();
+  const shownTris = mesh ? mesh.geometry.getIndex().count / 3 : 0;
   const hollowTag = state.wall > 0 ? ` wall=${state.wall.toFixed(1)}mm` : '';
   const negTag = state.negStyle !== 'none' ? ` neg=${state.negStyle}(${state.negStrands}@${state.negDensity.toFixed(2)})` : '';
   console.log(`perf: total=${dt}ms ${perfSummary()}`);
-  console.log(`gen: seed=${state.seed} size=${state.size}mm${hollowTag}${negTag} sym=${state.sym}${state.sym === 'radial' ? state.radialN : ''} ${branches.length}br ${accents.length}ac ${rings.length}rg ${triCount|0}tri voxel=${voxel.toFixed(2)}mm components=${nComp} bridges=${bridges} ${dt}ms`);
-  const warn = nComp > 1 ? ` · ⚠ ${nComp} shells` : '';
-  setStatus(`seed ${state.seed} · ${triCount|0} tris · ${rings.length} rings${warn}`);
+  console.log(`gen: seed=${state.seed} size=${state.size}mm${hollowTag}${negTag} sym=${state.sym}${state.sym === 'radial' ? state.radialN : ''} ${branches.length}br ${accents.length}ac ${rings.length}rg ${shownTris|0}tri(${detail}) base=${base.geom ? base.geom.getIndex().count / 3 : 0}tri voxel=${base.voxel.toFixed(2)}mm components=${base.nComp} bridges=${base.bridges} ${dt}ms`);
+  refreshStatusLine();
+  invalidate();
   // Only release busy + progress state when (a) we're still the freshest
   // generate (no newer one took over) and (b) no further regen is pending.
-  // During continuous slider drag the fast pass finishes before the full
-  // pass schedules; keeping busy on through both prevents spinner flicker.
   if (myToken === genToken && !fastScheduled && !fullTimer) {
     setBusy(false);
     showProgress(false);
@@ -7861,17 +8538,18 @@ function frameCamera() {
   controls.update();
 }
 
-// Every build phase reports through these, and every phase may have
-// swapped a mesh in the scene — so they double as render invalidation
-// points for the render-on-demand loop (v1.32.82).
-function setStatus(msg) { document.getElementById('status').textContent = msg; invalidate(); }
-function setBusy(on) { document.getElementById('statusBox').classList.toggle('busy', !!on); invalidate(); }
+// Status / progress text is DOM-only. (v1.32.82 had these invalidate the
+// canvas as a safety net; with every scene mutation now going through
+// presentBody / clearExport / updateRulers — which invalidate
+// themselves — that only caused the heavy mesh to be redrawn at every
+// progress message during a build.)
+function setStatus(msg) { document.getElementById('status').textContent = msg; }
+function setBusy(on) { document.getElementById('statusBox').classList.toggle('busy', !!on); }
 
 // Big progress overlay — visible by default during async generate phases.
 function setProgress(text) {
   const el = document.getElementById('progressText');
   if (el && text != null) el.textContent = text;
-  invalidate();
 }
 function showProgress(on, text) {
   const overlay = document.getElementById('progressOverlay');
@@ -7882,7 +8560,7 @@ function showProgress(on, text) {
 // Yield to the browser so the overlay can paint between blocking phases.
 // setTimeout(0) is more reliable than rAF when the previous frame already
 // fired — both patterns are used here for redundancy.
-function yieldFrame() { invalidate(); return new Promise(r => setTimeout(r, 0)); }
+function yieldFrame() { return new Promise(r => setTimeout(r, 0)); }
 
 // Generation token. Each generate() invocation increments this and stores
 // its own copy; at every yield point it checks whether a newer generate
@@ -7917,15 +8595,39 @@ async function downloadSTL() {
     setStatus('exporting STL…');
     await nextFrame();
 
-    // WYSIWYG export (v1.18.2): serialize whatever's currently in
-    // exportGroup — i.e. the exact body + rings the user is looking at.
-    // No rebuild, no double-compute, no parallel pipeline that could
-    // diverge from the preview. The Save-As-Is contract is what makes
-    // "what you see is what you get" actually true.
-    if (exportGroup.children.length === 0) {
+    // v1.32.83: the STL is written from the PRINT mesh — the same base
+    // the on-screen mesh was finished from, run through the full
+    // subdivide → texture → simplify → cleanup tail. Same form, same
+    // texture field, every triangle the old WYSIWYG export had (the
+    // file is byte-identical to pre-v1.32.83 output); the browser just
+    // no longer has to draw it.
+    // A build may still be in flight (the user clicked mid-generate):
+    // wait for it, so the file always matches the settled design.
+    const tWait = performance.now();
+    while (isBuildPending() && performance.now() - tWait < 180000) {
+      setProgress('finishing the build before export…');
+      await new Promise(r => setTimeout(r, 150));
+    }
+    const lb = lastBuildResult;
+    if (!lb || !lb.bodyMesh || !lb.baseGeom) {
       setStatus('export failed: nothing to export');
       a.remove();
       return;
+    }
+    if (!lb.printMesh) {
+      // Usually already prepared by the background worker; if the
+      // button was pressed before it finished, wait for it here.
+      setProgress('finishing the print-resolution mesh…');
+      setStatus('finishing print mesh…');
+      await nextFrame();
+      await ensurePrintMesh(lb);
+      if (lastBuildResult !== lb) {
+        setStatus('export cancelled — the design changed');
+        a.remove();
+        return;
+      }
+      setProgress('exporting STL…');
+      await nextFrame();
     }
 
     // Run the print-safety checks against the cached fieldInfo from the
@@ -7946,7 +8648,25 @@ async function downloadSTL() {
       for (const w of warns) console.warn('  ·', w);
     }
 
-    const stl = exporter.parse(exportGroup, { binary: true });
+    // Meshes in scene order — the print body standing in for the
+    // on-screen body — so body triangles are written first and ring
+    // triangles after, the order the file has always had.
+    exportGroup.updateMatrixWorld(true);
+    const stlMeshes = [];
+    exportGroup.traverse(o => { if (o.isMesh) stlMeshes.push(o === lb.bodyMesh ? lb.printMesh : o); });
+    let stl;
+    if (IS_LITTLE_ENDIAN) {
+      stl = writeBinarySTL(stlMeshes);
+    } else {
+      // Big-endian host (vanishingly rare): use three's exporter, with
+      // the print body swapped into the display body's slot.
+      const kids = exportGroup.children;
+      const slot = kids.indexOf(lb.bodyMesh);
+      const swap = slot >= 0 && lb.printMesh !== lb.bodyMesh;
+      if (swap) kids[slot] = lb.printMesh;
+      try { stl = exporter.parse(exportGroup, { binary: true }); }
+      finally { if (swap) kids[slot] = lb.bodyMesh; }
+    }
     const blob = new Blob([stl], { type: 'model/stl' });
     const url = URL.createObjectURL(blob);
     const matSlug = (MATERIALS[state.material] || MATERIALS.stainless).slug;
@@ -8126,6 +8846,35 @@ if (qualityEl) {
   });
 }
 
+// Display detail (v1.32.83): triangle budget for the on-screen mesh.
+// A view preference, not part of the creature — it is not encoded in
+// the configuration strings, and is remembered per browser instead.
+// Changing it re-finishes the display mesh from the cached base (no
+// field / marching cubes / repair), so it applies in a fraction of a
+// second; the STL is unaffected.
+const displayDetailEl = document.getElementById('displayDetail');
+try {
+  const saved = localStorage.getItem('radiolaria.displayDetail');
+  if (saved && Object.prototype.hasOwnProperty.call(DISPLAY_BUDGETS, saved)) state.displayDetail = saved;
+} catch (_) { /* storage unavailable — keep the default */ }
+if (displayDetailEl) {
+  displayDetailEl.value = displayDetailKey();
+  displayDetailEl.addEventListener('change', () => {
+    state.displayDetail = displayDetailEl.value;
+    try { localStorage.setItem('radiolaria.displayDetail', state.displayDetail); } catch (_) {}
+    // A build in flight reads state.displayDetail when it reaches its
+    // final pass; otherwise re-finish from the cached base right now.
+    if (isBuildPending()) return;
+    if (!lastBuildResult || !lastBuildResult.baseGeom) { scheduleRegen(); return; }
+    setBusy(true);
+    showProgress(true, state.displayDetail === 'print' ? 'building the print-resolution mesh…' : 'refining surface…');
+    setTimeout(async () => {
+      try { await applyDisplayDetail(); }
+      finally { if (!isBuildPending()) { setBusy(false); showProgress(false); } }
+    }, 30);
+  });
+}
+
 // Texture-detail dropdown (v1.23.0). Adds 0/1/2 levels of midpoint
 // subdivision before the texture displacement pass so the texture can
 // render at higher resolution than MC alone supports — without changing
@@ -8223,26 +8972,15 @@ if (colorizeEl) {
     // geometry. The render loop picks up the change next frame.
     const bodyMesh = lastBuildResult && lastBuildResult.bodyMesh;
     if (bodyMesh && lastBuildResult.branches) {
-      const oldMat = bodyMesh.material;
-      if (state.colorize) {
-        bodyMesh.material = new THREE.MeshPhysicalMaterial({
-          color: 0xffffff,
-          vertexColors: true,
-          metalness: 0.35,
-          roughness: 0.22,
-          clearcoat: 1.0,
-          clearcoatRoughness: 0.05,
-          flatShading: false,
-        });
-        colorizeMesh(bodyMesh, lastBuildResult.branches);
-      } else {
-        bodyMesh.material = material;
-        bodyMesh.geometry.deleteAttribute('color');
-      }
-      if (oldMat && oldMat !== material) oldMat.dispose();
+      if (state.colorize) applyColorizeMaterial(bodyMesh, lastBuildResult.branches);
+      else removeColorizeMaterial(bodyMesh);
+      dropOrbitProxy();          // its tint would be stale; rebuilt on demand
+      invalidate();
       return;
     }
-    scheduleRegen();
+    // A build is in flight (it reads state.colorize when it presents
+    // its mesh) or nothing is built yet.
+    if (!isBuildPending()) scheduleRegen();
   });
 }
 
@@ -8314,6 +9052,7 @@ function updateQualityLabels() {
 // at top. Each note is one short line — the full commit body lives in
 // git, this is just the user-visible changelog.
 const VERSION_LOG = [
+  { v: 'v1.32.83', date: '2026-12-19', n: 'Display mesh and print mesh are now two different things. The pipeline is split into a BASE (field → marching cubes → connectivity repair — the form itself) and two finishes of that one base: a light DISPLAY mesh for the screen and the full-detail PRINT mesh for the STL. The browser no longer draws — or waits for — millions of triangles nobody can see at screen scale, while the STL is byte-for-byte what it was before (verified: identical file, and identical print mesh across 13 setting combinations and all four creatures). Default Coralline: first form on screen in well under a second, finished view in ~5s (48s two versions ago), 833k triangles on screen instead of 2.2M. (1) Builds in passes: a coarse 64³ form replaces the old creature almost immediately; the full-resolution surface follows, already textured, while connectivity repair finishes behind it. (2) New "Display detail" control (Fast ≤250k / Balanced ≤700k / Fine ≤1.6M / Print-exact): the triangle budget for the screen only; switching re-finishes from the cached base in a fraction of a second with no rebuild; remembered per browser. The texture is a function of position and its amplitude is matched to the print mesh, so bumps sit in the same places at the same height at every level. (3) The print mesh is built on a background worker after the design settles — the page stays interactive — assembled from the source of the very functions the page runs, so there is no second pipeline to drift. Falls back to the main thread if workers are unavailable. (4) STL export: instant when the print mesh is ready (it waits for the worker otherwise), written by a typed-array writer that reproduces three.js\'s exporter byte for byte about ten times faster. (5) Slider drags now show live coarse previews (previously the drag preview rarely finished before being superseded). (6) Orbit relief: if frames still fall below ~30 fps while orbiting, the pixel ratio drops first and then a ~120k-triangle proxy stands in until the camera rests. (7) The printability report\'s triangle line now describes the print mesh (estimated until built, then exact); the status line shows both counts. "Preview quality" is renamed "Resolution" since it sets the grid for screen and STL alike.' },
   { v: 'v1.32.82', date: '2026-12-19', n: 'Performance pass driven by a real-browser profile (headless Chromium, CPU profiler) — every change verified byte-identical: same mesh fingerprint for all four creatures and a byte-for-byte identical exported STL. Default Coralline build 48s → 12s; Radiolarian 148s → 30s. (1) Field snapshot: the connectivity-repair loop rebuilt the ENTIRE SDF — rasterizing every branch — once per added vein (13 times on the default seed, 27 of 48 seconds). The field up to the bridge-union stage is identical every time, so it is now computed once and each repair starts from an exact copy. (2) Wall auto-fix applied up front: the fix depends only on wall, material and voxel size, all known before building, but was discovered after a complete build and triggered a complete second build — and for non-Radiolarian creatures it was applied to a clone and forgotten, so EVERY generate ran the whole pipeline twice. (3) Render on demand: the canvas was redrawn every animation frame forever, even at rest; now only when the camera, mesh or UI changes (0 idle frames). (4) Adaptive pixel ratio: on hi-DPI screens, if orbiting drops below ~30 fps the canvas renders at 1× until the camera rests. (5) Marching cubes skips voxel rows with nothing inside; the sealed-cavity flood uses raster sweeps plus an exact BFS finish and reuses its scratch buffers. (6) New per-stage timing: each build logs a `perf:` line to the console.' },
   { v: 'v1.32.81', date: '2026-07-04', n: 'Sub-tolerance texture-detail cap (Tier 2 of the ultracode review — the one visible-output change, deliberately shipped alone so it can be eyeballed). At Extreme texture detail the mesh is subdivided ×64 so noise octaves can displace at 0.14–0.33mm feature sizes — but a Mesh-simplify tolerance ≥ 0.25mm (the Extreme default and everything above it) clusters those vertices away immediately afterward. The finest subdivision level was computed and then annihilated every rebuild. Now: when simplify tolerance ≥ 0.25mm, effective subdivision is capped at 2 levels (×16), keeping every octave the simplify stage can actually preserve. Cuts the subdivide + texture + simplify-weld stages roughly 4× — the single largest remaining time slice at default settings. Lower simplify settings (Off through Aggressive) still get the full ×64. Visual difference at the defaults is at/below the simplify tolerance, i.e. effectively imperceptible in the final mesh.' },
   { v: 'v1.32.80', date: '2026-07-04', n: 'Ultracode review round — geometry BUGFIX + second performance pass (Tier 1 of the 50-agent review; every change re-verified in the Node harness). BUGFIX: scaleStructureToSize now dedups shared Vector3s — four generator sites (Acantharian parent-spine corkscrews, recursive child spines, Coralline fern fiddleheads, Foraminiferan fuzz filaments) pushed consecutive chain capsules sharing waypoint objects, so interior waypoints were scaled k² instead of k, warping every multi-segment chain in a size-dependent way (same bug class as the v1.32.64 child-arc fix, now fixed centrally). Perf: (1) fastMergeVertices memoizes per SOURCE vertex — post-subdivision welds hashed each of ~6.7M verts ~6× through the 40M-entry index, now once (bit-identical output); (2) simplify/manifoldWeld weld on POSITION only — normals were hashed then immediately recomputed, doubling tuple work and blocking seam-vertex merges (this also makes manifoldWeld actually close seams as intended); (3) new fastComputeNormals (flat typed arrays, same algorithm) replaces three\'s Vector3-based computeVertexNormals at every multi-million-vert call site, and redundant passes were eliminated: the post-Phase-2 pass is skipped when subdivision immediately deletes it, the post-texture pass is skipped when simplify/weld/smooth recompute normals anyway; (4) buildField row-cull — skips AABB rows farther from the branch segment than a conservative influence margin (max radius ×1.15 + 2× global smin k + dilation + 2 voxels); marched surface verified identical, ~half the rows skipped; (5) findBridge brute-force O(main×stray) nearest-pair replaced with an exact uniform-grid shell search — kills multi-second stalls on connectivity-repair seeds; (6) analyzePrintability no longer re-runs the full sealed-cavity BFS for hollow-fill (buildField already ran it with fill=true; result is 0 by construction); (7) detectSealedCavities BFS closures inlined (millions of arrow-fn allocations removed); (8) findOuterHullVertices hypot→sqrt; (9) subdivideMidpoint final level copies to an exact-size buffer instead of retaining the ~25%-oversized allocation.' },
@@ -8607,6 +9346,7 @@ function refreshUIFromState() {
   applyMaterial(state.material);
   if (textureEl) textureEl.value = state.texture;
   if (qualityEl) qualityEl.value = state.quality;
+  { const dd = document.getElementById('displayDetail'); if (dd) dd.value = displayDetailKey(); }
   if (textureDetailEl) textureDetailEl.value = state.textureDetail;
   if (simplifyEl) simplifyEl.value = state.simplify;
   if (dropShellsEl) dropShellsEl.value = state.dropShells;
@@ -8781,7 +9521,7 @@ adpResetBtn.addEventListener('click', () => {
 });
 
 document.getElementById('resetBtn').addEventListener('click', () => {
-  Object.assign(state, DEFAULTS);
+  { const dd = state.displayDetail; Object.assign(state, DEFAULTS); state.displayDetail = dd; }  // Display detail is a view preference — Reset leaves it alone
   refreshUIFromState();
   scheduleRegen();
 });
