@@ -1033,7 +1033,7 @@
     <div id="panelFooter">
       <!-- Hardcoded version is rendered immediately on page load — must match VERSION const in the module script. -->
       <span>
-        <span id="version">v1.32.81</span>
+        <span id="version">v1.32.82</span>
         <button id="versionLogLink" type="button" title="Show version log">log</button>
       </span>
       <span id="costReadout" title="Estimated mass and print cost for the selected material">—</span>
@@ -1100,7 +1100,7 @@ import { STLExporter } from 'three/addons/exporters/STLExporter.js';
 // Keep this in sync with the hardcoded version string in #version
 // in the panel-footer markup below — the HTML uses it before the ES
 // module finishes loading so the footer never shows a stale value.
-const VERSION = "v1.32.81";
+const VERSION = "v1.32.82";
 document.getElementById('version').textContent = VERSION;
 
 // ---------- State ----------
@@ -1900,6 +1900,15 @@ controls.panSpeed = 0.8;
 controls.minDistance = 30;
 controls.maxDistance = 600;
 
+// Render-on-demand state (v1.32.82) — see the render loop for the full
+// story. Declared here because resize() and the scene-mutation helpers
+// below call invalidate() during module evaluation.
+let renderDirtyUntil = 0;
+function invalidate(ms = 300) {
+  const until = performance.now() + ms;
+  if (until > renderDirtyUntil) renderDirtyUntil = until;
+}
+
 // Lights: key + fill + rim
 const key = new THREE.DirectionalLight(0xffffff, 1.6);
 key.position.set(120, 180, 120);
@@ -2183,6 +2192,7 @@ function applyMaterial(key) {
   material.color.setHex(m.color);
   material.metalness = m.metalness;
   material.roughness = m.roughness;
+  invalidate();
 }
 
 // ---------- Resize ----------
@@ -2193,6 +2203,7 @@ function resize() {
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
+  invalidate();
 }
 new ResizeObserver(resize).observe(canvas);
 window.addEventListener('orientationchange', () => setTimeout(resize, 120));
@@ -2245,9 +2256,71 @@ resize();
 })();
 
 // ---------- Render loop ----------
+// v1.32.82 perf: render on demand. The old loop redrew the whole scene
+// every animation frame forever (up to 120 Hz on ProMotion displays),
+// even when nothing was moving — a multi-million-triangle draw 60–120
+// times a second while the user just looked at it, and competing with
+// the build for the main thread while it generated. Now a frame is
+// drawn only when something changed: the camera moved (OrbitControls
+// 'change', including damping inertia), the canvas resized, a build
+// phase swapped a mesh, or any UI input happened. invalidate() opens a
+// short "dirty" window rather than flagging a single frame, so
+// anything that settles over a few frames (damping, CSS transitions
+// resizing the canvas, late texture uploads) still paints.
+// (renderDirtyUntil + invalidate() are declared up next to the controls
+// setup, because resize() runs before this point during module eval.)
+invalidate(2000);
+controls.addEventListener('change', () => invalidate());
+for (const evt of ['pointerdown', 'pointerup', 'wheel', 'keydown', 'keyup', 'input', 'change', 'click', 'touchstart', 'touchend']) {
+  window.addEventListener(evt, () => invalidate(500), { capture: true, passive: true });
+}
+document.addEventListener('visibilitychange', () => invalidate(1000));
+
+// Adaptive pixel ratio while orbiting. On hi-DPI displays the canvas
+// has 4× the pixels of its CSS size; if frames are arriving slower
+// than ~30 fps DURING an orbit/zoom/pan, drop to 1× for the rest of
+// the interaction and snap back to full resolution the moment the
+// camera rests. Machines that keep up never see the switch. Once a
+// mesh has proven too heavy the drop is applied at the start of the
+// next interaction too (no warm-up stutter); a new build resets that.
+const DPR_FULL = Math.min(window.devicePixelRatio || 1, 2);
+const DPR_FAST = Math.min(DPR_FULL, 1);
+let dprNow = DPR_FULL;
+let orbiting = false, orbitSlowFrames = 0, dprStruggling = false;
+let lastFrameAt = 0, restoreDprAt = 0;
+function setDpr(v) {
+  if (v === dprNow) return;
+  dprNow = v;
+  renderer.setPixelRatio(v);
+  invalidate();
+}
+controls.addEventListener('start', () => {
+  orbiting = true;
+  orbitSlowFrames = 0;
+  if (dprStruggling) setDpr(DPR_FAST);
+});
+controls.addEventListener('end', () => {
+  orbiting = false;
+  restoreDprAt = performance.now() + 250;
+});
+function resetDprLearning() { dprStruggling = false; orbitSlowFrames = 0; }
+
 function tick() {
-  controls.update();
-  renderer.render(scene, camera);
+  const moved = controls.update();
+  const now = performance.now();
+  if (moved || now < renderDirtyUntil) {
+    if (orbiting && DPR_FAST < DPR_FULL && dprNow === DPR_FULL) {
+      const dtFrame = now - lastFrameAt;
+      if (dtFrame > 34 && dtFrame < 1000) orbitSlowFrames++;
+      else if (orbitSlowFrames > 0) orbitSlowFrames--;
+      if (orbitSlowFrames >= 4) { dprStruggling = true; setDpr(DPR_FAST); }
+    }
+    lastFrameAt = now;
+    renderer.render(scene, camera);
+  } else if (!orbiting && dprNow !== DPR_FULL && now > restoreDprAt) {
+    // Camera at rest: return to full resolution and paint one crisp frame.
+    setDpr(DPR_FULL);
+  }
   requestAnimationFrame(tick);
 }
 requestAnimationFrame(tick);
@@ -2275,6 +2348,7 @@ function clearExport() {
     exportGroup.remove(m);
     if (m.geometry) m.geometry.dispose();
   }
+  invalidate();
 }
 
 // Orthonormal frame where t is the given tangent. Writes into u, v.
@@ -2834,10 +2908,42 @@ function marchingCubes(field, nx, ny, nz, ox, oy, oz, vs, iso) {
   let total = 0;
   const edge = new Float32Array(36);
   const vv = new Float32Array(8);
+  // v1.32.82 perf: per-row "inside" extents. A cell can only emit
+  // triangles if at least one of its 8 corners is inside the surface
+  // (field < iso). One linear pre-pass records, for every voxel row,
+  // the first and last inside x; each cell row then scans only the x
+  // span its four voxel rows could contribute to. Cells outside that
+  // span have all corners outside → case 0 → the old loop skipped them
+  // too, just after 8 loads and 8 compares each. Emission order is
+  // unchanged, so the output buffer is identical.
+  const rowLo = new Int32Array(ny * nz);
+  const rowHi = new Int32Array(ny * nz);
+  for (let z = 0; z < nz; z++) {
+    for (let y = 0; y < ny; y++) {
+      const base = z * strideZ + y * nx;
+      let lo = nx, hi = -1;
+      for (let x = 0; x < nx; x++) {
+        if (field[base + x] < iso) { lo = x; break; }
+      }
+      if (lo < nx) {
+        for (let x = nx - 1; x >= lo; x--) {
+          if (field[base + x] < iso) { hi = x; break; }
+        }
+      }
+      rowLo[z * ny + y] = lo;
+      rowHi[z * ny + y] = hi;
+    }
+  }
   for (let z = 0; z < nz - 1; z++) {
     for (let y = 0; y < ny - 1; y++) {
       const rowBase = z * strideZ + y * nx;
-      for (let x = 0; x < nx - 1; x++) {
+      const r00 = z * ny + y, r01 = r00 + 1, r10 = r00 + ny, r11 = r10 + 1;
+      const spanHi = Math.max(rowHi[r00], rowHi[r01], rowHi[r10], rowHi[r11]);
+      if (spanHi < 0) continue;
+      let xStart = Math.min(rowLo[r00], rowLo[r01], rowLo[r10], rowLo[r11]) - 1;
+      if (xStart < 0) xStart = 0;
+      const xEnd = spanHi > nx - 2 ? nx - 2 : spanHi;
+      for (let x = xStart; x <= xEnd; x++) {
         const i0 = rowBase + x;
         vv[0] = field[i0];
         vv[1] = field[i0 + 1];
@@ -2942,6 +3048,25 @@ function sdTetrahedron(lx, ly, lz, s) {
   const t1 = Math.abs(lx + ly) - lz;
   const t2 = Math.abs(lx - ly) + lz;
   return (Math.max(t1, t2) - s) * 0.57735026;
+}
+
+// ---------- Build-stage timing (v1.32.82) ----------
+// Lightweight per-stage accumulators. generate() resets them at the
+// start of a build and logs one `perf:` line at the end, so "which
+// stage is slow on MY machine" is answerable from the devtools console.
+const PERF = { t: Object.create(null), n: Object.create(null) };
+function perfReset() { PERF.t = Object.create(null); PERF.n = Object.create(null); }
+function perfTime(label, fn) {
+  const t0 = performance.now();
+  const r = fn();
+  PERF.t[label] = (PERF.t[label] || 0) + (performance.now() - t0);
+  PERF.n[label] = (PERF.n[label] || 0) + 1;
+  return r;
+}
+function perfSummary() {
+  return Object.keys(PERF.t)
+    .map(k => `${k}=${PERF.t[k].toFixed(0)}ms${PERF.n[k] > 1 ? '×' + PERF.n[k] : ''}`)
+    .join(' ');
 }
 
 // ---------- Field builder + body mesh (Chunk 3c) ----------
@@ -3214,7 +3339,13 @@ function carveNegPaths(field, nx, ny, nz, ox, oy, oz, voxel, paths) {
   }
 }
 
-function buildField(branches, accents, s, targetVoxels = 96, postCarveBranches = []) {
+// Sampling grid for a structure: padded bounding box of every branch +
+// accent, divided so the longest axis spans `targetVoxels`. Factored
+// out of buildField (v1.32.82) so generate() can learn the voxel size
+// BEFORE building — the wall auto-fix depends only on it. Populates the
+// shared _sizeV scratch vector as a side effect (buildField's hollow
+// stage reads it), exactly as the inline code did.
+function computeFieldGrid(branches, accents, targetVoxels) {
   const box = new THREE.Box3();
   let maxR = 0;
   for (const b of branches) {
@@ -3237,16 +3368,35 @@ function buildField(branches, accents, s, targetVoxels = 96, postCarveBranches =
   const nx = Math.max(8, Math.ceil(_sizeV.x / voxel) + 1);
   const ny = Math.max(8, Math.ceil(_sizeV.y / voxel) + 1);
   const nz = Math.max(8, Math.ceil(_sizeV.z / voxel) + 1);
-  const ox = box.min.x, oy = box.min.y, oz = box.min.z;
+  return { voxel, nx, ny, nz, ox: box.min.x, oy: box.min.y, oz: box.min.z };
+}
+
+function buildField(branches, accents, s, targetVoxels = 96, postCarveBranches = [], cache = null) {
+  const { voxel, nx, ny, nz, ox, oy, oz } = computeFieldGrid(branches, accents, targetVoxels);
   const stride = nx * ny;
 
-  const field = new Float32Array(nx * ny * nz);
-  field.fill(1e6);
+  // v1.32.82 perf: pre-bridge field snapshot. buildBodyMesh's
+  // connectivity-repair loop calls buildField once per added vein
+  // (the default Coralline seed needs 12), and the ONLY input that
+  // changes between those calls is postCarveBranches. Everything up to
+  // the post-carve stage — rasterizing every branch, accents, hollow
+  // shell, negative-space carving — is identical each time, yet it was
+  // recomputed from scratch: 27 of 48 seconds in a real-browser
+  // profile. With a `cache` object the pre-bridge field is computed
+  // once, stored, and every later call starts from an exact copy.
+  // The grid depends only on branches/accents/targetVoxels, never on
+  // the bridges, so the copy is bit-identical to a recompute.
+  const reusePre = !!(cache && cache.pre && cache.pre.length === nx * ny * nz);
+  const field = reusePre ? new Float32Array(cache.pre) : new Float32Array(nx * ny * nz);
 
   // Clamp primitive radius to at least 0.8 × voxel so thin tips don't
   // alias out of the sampling grid.
   const minR = voxel * 0.8;
   const kBase = s.smooth;
+
+  preCarve: {
+  if (reusePre) break preCarve;
+  field.fill(1e6);
 
   // v1.32.80 perf: per-row cull margin. A capsule is diagonal in its
   // AABB, so ~half the AABB's x-rows never come within the branch's
@@ -3470,6 +3620,9 @@ function buildField(branches, accents, s, targetVoxels = 96, postCarveBranches =
     const paths = generateNegPaths(branches, s, negRng);
     if (paths.length) carveNegPaths(field, nx, ny, nz, ox, oy, oz, voxel, paths);
   }
+
+  if (cache) cache.pre = new Float32Array(field);
+  } // end preCarve
 
   // Post-carve union-rasterize (Chunk 3d follow-up, v1.7.1). Bridge
   // capsules added by buildBodyMesh's auto-repair must survive the neg-
@@ -4085,15 +4238,17 @@ async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentTok
 
   // Helper: rebuild the field with current bridges, run MC, dedupe verts,
   // and re-check connectivity. Updates f/geom/comp in the closure.
+  const fieldCache = {};   // pre-bridge field snapshot, shared by every rebuild()
   const rebuild = () => {
     const postCarve = bridges.length ? innerLinks.concat(bridges) : innerLinks;
-    f = buildField(branches, accents, s, previewVoxels, postCarve);
-    const raw = marchingCubes(f.field, f.nx, f.ny, f.nz, f.ox, f.oy, f.oz, f.voxel, 0);
+    f = perfTime(fieldCache.pre ? 'field(repair)' : 'field', () =>
+      buildField(branches, accents, s, previewVoxels, postCarve, fieldCache));
+    const raw = perfTime('mc', () => marchingCubes(f.field, f.nx, f.ny, f.nz, f.ox, f.oy, f.oz, f.voxel, 0));
     const rawVerts = raw.getAttribute('position').count;
     if (rawVerts === 0) { raw.dispose(); geom = null; comp = { nComp: 0, vertComp: null }; return; }
-    geom = fastMergeVertices(raw, 1e-4);
+    geom = perfTime('weld', () => fastMergeVertices(raw, 1e-4));
     raw.dispose();
-    comp = countComponents(geom);
+    comp = perfTime('components', () => countComponents(geom));
   };
 
   // ----- Initial body build. Show it as soon as it's ready so the user
@@ -4254,7 +4409,7 @@ async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentTok
   // texture detail without remeshing morphology. Skip entirely for
   // smooth texture — subdivision without displacement just bloats the
   // STL with no visual gain.
-  if (effSubLevels > 0) subdivideMidpoint(geom, effSubLevels);
+  if (effSubLevels > 0) perfTime('subdivide', () => subdivideMidpoint(geom, effSubLevels));
   // Surface texture is applied in mesh domain (v1.22.0+) — operates on
   // vertex positions along their existing normals so it can't fill
   // negative-space tunnels the way the v1.21.x SDF-domain pass did.
@@ -4267,7 +4422,7 @@ async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentTok
     (SIMPLIFY_TOLS[s.simplify] || 0) > 0 ||
     (MANIFOLDWELD_TOLS[s.manifoldWeld] || 0) > 0 ||
     (SMOOTHSURFACE_PASSES[s.smoothSurface] || 0) > 0);
-  applyVertexTexture(geom, s, texNormalsRedundant);
+  perfTime('texture', () => applyVertexTexture(geom, s, texNormalsRedundant));
 
   // Mesh simplify (v1.25.1 — replaces v1.25.0's SimplifyModifier which
   // OOM-crashed on 7M+ tri inputs). Vertex-clustering decimation via
@@ -4276,7 +4431,7 @@ async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentTok
   const simplifyTol = SIMPLIFY_TOLS[s.simplify] || 0;
   if (simplifyTol > 0 && !previewLite) {
     try {
-      const simplified = mergeAndFilterDegenerates(geom, simplifyTol);
+      const simplified = perfTime('simplify', () => mergeAndFilterDegenerates(geom, simplifyTol));
       geom.dispose();
       geom = simplified;
     } catch (e) {
@@ -4293,20 +4448,20 @@ async function buildBodyMesh(branches, accents, s, previewVoxels = 96, parentTok
   // All skipped in the 64³ drag preview (export prep, not morphology).
   const dropMin = previewLite ? 0 : (DROPSHELLS_THRESHOLDS[s.dropShells] || 0);
   if (dropMin > 0) {
-    try { geom = dropTinyShells(geom, dropMin); }
+    try { geom = perfTime('dropShells', () => dropTinyShells(geom, dropMin)); }
     catch (e) { console.warn('dropTinyShells failed:', e.message); }
   }
   const weldTol = previewLite ? 0 : (MANIFOLDWELD_TOLS[s.manifoldWeld] || 0);
   if (weldTol > 0) {
     try {
-      const welded = mergeAndFilterDegenerates(geom, weldTol);
+      const welded = perfTime('manifoldWeld', () => mergeAndFilterDegenerates(geom, weldTol));
       geom.dispose();
       geom = welded;
     } catch (e) { console.warn('manifoldWeld failed:', e.message); }
   }
   const smoothPasses = previewLite ? 0 : (SMOOTHSURFACE_PASSES[s.smoothSurface] || 0);
   if (smoothPasses > 0) {
-    try { geom = smoothLaplacian(geom, smoothPasses); }
+    try { geom = perfTime('smooth', () => smoothLaplacian(geom, smoothPasses)); }
     catch (e) { console.warn('smoothLaplacian failed:', e.message); }
   }
 
@@ -6910,11 +7065,27 @@ function generateSupportPaths(anchors, fieldInfo, s) {
   return paths;
 }
 
+// Scratch buffers for detectSealedCavities, reused across calls of the
+// same grid size (the repair loop calls it once per rebuild — 13× on
+// the default seed — and was allocating ~20MB of typed arrays each time).
+let _cavScratch = null;
+
 function detectSealedCavities(field, nx, ny, nz, voxel, fill = false) {
   const stride = nx * ny;
   const total = nx * ny * nz;
-  const reachable = new Uint8Array(total);
-  const queue = new Int32Array(total);
+  if (!_cavScratch || _cavScratch.total !== total) {
+    _cavScratch = {
+      total,
+      reachable: new Uint8Array(total),
+      queue: new Int32Array(total),
+      compId: new Int32Array(total),
+    };
+  } else {
+    _cavScratch.reachable.fill(0);
+    _cavScratch.compId.fill(0);
+  }
+  const reachable = _cavScratch.reachable;
+  const queue = _cavScratch.queue;
   let qHead = 0, qTail = 0;
 
   // Seed: every empty-space voxel on the bounding-box boundary. The
@@ -6928,38 +7099,74 @@ function detectSealedCavities(field, nx, ny, nz, voxel, fill = false) {
       for (let x = 0; x < nx; x++) {
         if (!onZ && !onY && x !== 0 && x !== nx - 1) continue;
         const idx = yBase + x;
-        if (field[idx] > 0 && !reachable[idx]) {
+        if (field[idx] > 0) reachable[idx] = 1;
+      }
+    }
+  }
+
+  // Exterior-air flood (6-neighbour). v1.32.82 perf: the reachable set
+  // is the closure of the boundary seeds under 6-adjacency through air,
+  // and that closure is the same whatever order it is discovered in. A
+  // queue BFS visits ~2M air voxels one at a time, decoding x/y/z with
+  // two divisions each. Instead: two forward + two backward raster
+  // sweeps (pure sequential memory access, no queue) mark the
+  // overwhelming majority of exterior air — it is one big, mostly
+  // convex region — and a queue BFS then finishes exactly, seeded with
+  // whatever the sweeps left behind (air tucked behind concavities).
+  // Every seeded/enqueued voxel is an interior voxel (all boundary air
+  // is already marked), so its six neighbours are always valid indices
+  // and the BFS needs no coordinate decode at all.
+  for (let round = 0; round < 2; round++) {
+    for (let z = 1; z < nz - 1; z++) {
+      for (let y = 1; y < ny - 1; y++) {
+        const base = z * stride + y * nx;
+        for (let x = 1; x < nx - 1; x++) {
+          const idx = base + x;
+          if (!reachable[idx] && field[idx] > 0 &&
+              (reachable[idx - 1] | reachable[idx - nx] | reachable[idx - stride])) reachable[idx] = 1;
+        }
+      }
+    }
+    for (let z = nz - 2; z >= 1; z--) {
+      for (let y = ny - 2; y >= 1; y--) {
+        const base = z * stride + y * nx;
+        for (let x = nx - 2; x >= 1; x--) {
+          const idx = base + x;
+          if (!reachable[idx] && field[idx] > 0 &&
+              (reachable[idx + 1] | reachable[idx + nx] | reachable[idx + stride])) reachable[idx] = 1;
+        }
+      }
+    }
+  }
+  // Frontier: any still-unmarked interior air voxel touching marked air.
+  for (let z = 1; z < nz - 1; z++) {
+    for (let y = 1; y < ny - 1; y++) {
+      const base = z * stride + y * nx;
+      for (let x = 1; x < nx - 1; x++) {
+        const idx = base + x;
+        if (!reachable[idx] && field[idx] > 0 &&
+            (reachable[idx - 1] | reachable[idx + 1] | reachable[idx - nx] |
+             reachable[idx + nx] | reachable[idx - stride] | reachable[idx + stride])) {
           reachable[idx] = 1;
           queue[qTail++] = idx;
         }
       }
     }
   }
-
-  // BFS through empty-space connectivity (6-neighbour).
-  // v1.32.80 perf: neighbor checks inlined — the old per-dequeue
-  // closure allocated millions of arrow functions across the flood
-  // (this BFS visits nearly every empty voxel), and its n<0/n>=total
-  // bounds test was redundant (the x/y/z guards already ensure
-  // validity).
   while (qHead < qTail) {
     const idx = queue[qHead++];
-    const z = (idx / stride) | 0;
-    const rem = idx - z * stride;
-    const y = (rem / nx) | 0;
-    const x = rem - y * nx;
     let n;
-    if (x > 0)      { n = idx - 1;      if (!reachable[n] && field[n] > 0) { reachable[n] = 1; queue[qTail++] = n; } }
-    if (x < nx - 1) { n = idx + 1;      if (!reachable[n] && field[n] > 0) { reachable[n] = 1; queue[qTail++] = n; } }
-    if (y > 0)      { n = idx - nx;     if (!reachable[n] && field[n] > 0) { reachable[n] = 1; queue[qTail++] = n; } }
-    if (y < ny - 1) { n = idx + nx;     if (!reachable[n] && field[n] > 0) { reachable[n] = 1; queue[qTail++] = n; } }
-    if (z > 0)      { n = idx - stride; if (!reachable[n] && field[n] > 0) { reachable[n] = 1; queue[qTail++] = n; } }
-    if (z < nz - 1) { n = idx + stride; if (!reachable[n] && field[n] > 0) { reachable[n] = 1; queue[qTail++] = n; } }
+    n = idx - 1;      if (!reachable[n] && field[n] > 0) { reachable[n] = 1; queue[qTail++] = n; }
+    n = idx + 1;      if (!reachable[n] && field[n] > 0) { reachable[n] = 1; queue[qTail++] = n; }
+    n = idx - nx;     if (!reachable[n] && field[n] > 0) { reachable[n] = 1; queue[qTail++] = n; }
+    n = idx + nx;     if (!reachable[n] && field[n] > 0) { reachable[n] = 1; queue[qTail++] = n; }
+    n = idx - stride; if (!reachable[n] && field[n] > 0) { reachable[n] = 1; queue[qTail++] = n; }
+    n = idx + stride; if (!reachable[n] && field[n] > 0) { reachable[n] = 1; queue[qTail++] = n; }
   }
 
   // Pass 2: count connected components among the SEALED voxels and
   // sum their volumes. Reusing the queue array.
-  const compId = new Int32Array(total);
+  const compId = _cavScratch.compId;
   let nCavities = 0;
   let sealedVoxels = 0;
   for (let i = 0; i < total; i++) {
@@ -7449,7 +7656,8 @@ async function generate(previewVoxels = 96) {
   const eff = effectiveState(state);
 
   const t0 = performance.now();
-  const { branches: rawBranches, accents: rawAccents } = generateStructure(eff);
+  perfReset();
+  const { branches: rawBranches, accents: rawAccents } = perfTime('structure', () => generateStructure(eff));
   scaleStructureToSize(rawBranches, rawAccents, eff.size);
   const { branches, accents } = applySymmetry(rawBranches, rawAccents, eff);
 
@@ -7477,6 +7685,36 @@ async function generate(previewVoxels = 96) {
     exportGroup.add(previewMesh);
     await yieldFrame();
   };
+
+  // v1.32.82 perf: apply the wall auto-fix BEFORE the first build.
+  // The only auto-fixable checks ('wall' and 'resolution') depend on
+  // nothing but the wall setting, the material minimum and the voxel
+  // size — and the voxel size depends only on the branch bounding box,
+  // which is known right now. The loop below used to discover the
+  // failure after a complete build, apply the fix, and build everything
+  // a second time. Worse, for every non-Radiolarian creature `eff` is a
+  // clone of `state`, so the fix was never remembered: the default
+  // Coralline at 150mm / Ultra ran the entire pipeline TWICE on every
+  // single generate. Running the same analyze → applyAutoFix code on
+  // the pre-computed voxel size gives the identical fixed wall, so the
+  // one build below produces exactly the mesh the second build used to.
+  // (Skipped on the 64³ drag preview, as the loop always was.)
+  let preFixCount = 0;
+  if (previewVoxels > 64) {
+    const grid = computeFieldGrid(branches, accents, previewVoxels);
+    const preReport = analyzePrintability({ voxel: grid.voxel, nComp: 1, triCount: 0 }, [], eff, branches);
+    const preFixes = applyAutoFix(eff, preReport.checks, grid.voxel);
+    if (preFixes.length) {
+      preFixCount = 1;
+      if (bindings.wall && state.bodyMode === 'hollow') {
+        bindings.wall.el.value = String(state.wall.toFixed(1));
+        bindings.wall.update();
+      }
+      setProgress(`auto-fix: ${preFixes.join(', ')}…`);
+      await yieldFrame();
+      if (myToken !== genToken) return;
+    }
+  }
 
   let result = await buildBodyMesh(branches, accents, eff, previewVoxels, myToken, onPhase);
   if (myToken !== genToken) return;
@@ -7508,8 +7746,8 @@ async function generate(previewVoxels = 96) {
     setProgress('printability check…');
     await yieldFrame();
     if (myToken !== genToken) return;
-    let report = analyzePrintability(result, rings, eff, branches);
-    let fixCount = 0;
+    let report = perfTime('analyze', () => analyzePrintability(result, rings, eff, branches));
+    let fixCount = preFixCount;
     const MAX_FIX = 3;
     while (!report.pass && fixCount < MAX_FIX) {
       const fixes = applyAutoFix(eff, report.checks, voxel);
@@ -7586,11 +7824,15 @@ async function generate(previewVoxels = 96) {
 
   // Rulers reflect the actual rendered bounding box (includes rings).
   updateRulers();
+  // New mesh → forget whether the previous one was too heavy to orbit
+  // at full pixel ratio (adaptive-DPR learning, v1.32.82).
+  resetDprLearning();
 
   const dt = (performance.now() - t0) | 0;
   frameCamera();
   const hollowTag = state.wall > 0 ? ` wall=${state.wall.toFixed(1)}mm` : '';
   const negTag = state.negStyle !== 'none' ? ` neg=${state.negStyle}(${state.negStrands}@${state.negDensity.toFixed(2)})` : '';
+  console.log(`perf: total=${dt}ms ${perfSummary()}`);
   console.log(`gen: seed=${state.seed} size=${state.size}mm${hollowTag}${negTag} sym=${state.sym}${state.sym === 'radial' ? state.radialN : ''} ${branches.length}br ${accents.length}ac ${rings.length}rg ${triCount|0}tri voxel=${voxel.toFixed(2)}mm components=${nComp} bridges=${bridges} ${dt}ms`);
   const warn = nComp > 1 ? ` · ⚠ ${nComp} shells` : '';
   setStatus(`seed ${state.seed} · ${triCount|0} tris · ${rings.length} rings${warn}`);
@@ -7619,13 +7861,17 @@ function frameCamera() {
   controls.update();
 }
 
-function setStatus(msg) { document.getElementById('status').textContent = msg; }
-function setBusy(on) { document.getElementById('statusBox').classList.toggle('busy', !!on); }
+// Every build phase reports through these, and every phase may have
+// swapped a mesh in the scene — so they double as render invalidation
+// points for the render-on-demand loop (v1.32.82).
+function setStatus(msg) { document.getElementById('status').textContent = msg; invalidate(); }
+function setBusy(on) { document.getElementById('statusBox').classList.toggle('busy', !!on); invalidate(); }
 
 // Big progress overlay — visible by default during async generate phases.
 function setProgress(text) {
   const el = document.getElementById('progressText');
   if (el && text != null) el.textContent = text;
+  invalidate();
 }
 function showProgress(on, text) {
   const overlay = document.getElementById('progressOverlay');
@@ -7636,7 +7882,7 @@ function showProgress(on, text) {
 // Yield to the browser so the overlay can paint between blocking phases.
 // setTimeout(0) is more reliable than rAF when the previous frame already
 // fired — both patterns are used here for redundancy.
-function yieldFrame() { return new Promise(r => setTimeout(r, 0)); }
+function yieldFrame() { invalidate(); return new Promise(r => setTimeout(r, 0)); }
 
 // Generation token. Each generate() invocation increments this and stores
 // its own copy; at every yield point it checks whether a newer generate
@@ -8068,6 +8314,7 @@ function updateQualityLabels() {
 // at top. Each note is one short line — the full commit body lives in
 // git, this is just the user-visible changelog.
 const VERSION_LOG = [
+  { v: 'v1.32.82', date: '2026-12-19', n: 'Performance pass driven by a real-browser profile (headless Chromium, CPU profiler) — every change verified byte-identical: same mesh fingerprint for all four creatures and a byte-for-byte identical exported STL. Default Coralline build 48s → 12s; Radiolarian 148s → 30s. (1) Field snapshot: the connectivity-repair loop rebuilt the ENTIRE SDF — rasterizing every branch — once per added vein (13 times on the default seed, 27 of 48 seconds). The field up to the bridge-union stage is identical every time, so it is now computed once and each repair starts from an exact copy. (2) Wall auto-fix applied up front: the fix depends only on wall, material and voxel size, all known before building, but was discovered after a complete build and triggered a complete second build — and for non-Radiolarian creatures it was applied to a clone and forgotten, so EVERY generate ran the whole pipeline twice. (3) Render on demand: the canvas was redrawn every animation frame forever, even at rest; now only when the camera, mesh or UI changes (0 idle frames). (4) Adaptive pixel ratio: on hi-DPI screens, if orbiting drops below ~30 fps the canvas renders at 1× until the camera rests. (5) Marching cubes skips voxel rows with nothing inside; the sealed-cavity flood uses raster sweeps plus an exact BFS finish and reuses its scratch buffers. (6) New per-stage timing: each build logs a `perf:` line to the console.' },
   { v: 'v1.32.81', date: '2026-07-04', n: 'Sub-tolerance texture-detail cap (Tier 2 of the ultracode review — the one visible-output change, deliberately shipped alone so it can be eyeballed). At Extreme texture detail the mesh is subdivided ×64 so noise octaves can displace at 0.14–0.33mm feature sizes — but a Mesh-simplify tolerance ≥ 0.25mm (the Extreme default and everything above it) clusters those vertices away immediately afterward. The finest subdivision level was computed and then annihilated every rebuild. Now: when simplify tolerance ≥ 0.25mm, effective subdivision is capped at 2 levels (×16), keeping every octave the simplify stage can actually preserve. Cuts the subdivide + texture + simplify-weld stages roughly 4× — the single largest remaining time slice at default settings. Lower simplify settings (Off through Aggressive) still get the full ×64. Visual difference at the defaults is at/below the simplify tolerance, i.e. effectively imperceptible in the final mesh.' },
   { v: 'v1.32.80', date: '2026-07-04', n: 'Ultracode review round — geometry BUGFIX + second performance pass (Tier 1 of the 50-agent review; every change re-verified in the Node harness). BUGFIX: scaleStructureToSize now dedups shared Vector3s — four generator sites (Acantharian parent-spine corkscrews, recursive child spines, Coralline fern fiddleheads, Foraminiferan fuzz filaments) pushed consecutive chain capsules sharing waypoint objects, so interior waypoints were scaled k² instead of k, warping every multi-segment chain in a size-dependent way (same bug class as the v1.32.64 child-arc fix, now fixed centrally). Perf: (1) fastMergeVertices memoizes per SOURCE vertex — post-subdivision welds hashed each of ~6.7M verts ~6× through the 40M-entry index, now once (bit-identical output); (2) simplify/manifoldWeld weld on POSITION only — normals were hashed then immediately recomputed, doubling tuple work and blocking seam-vertex merges (this also makes manifoldWeld actually close seams as intended); (3) new fastComputeNormals (flat typed arrays, same algorithm) replaces three\'s Vector3-based computeVertexNormals at every multi-million-vert call site, and redundant passes were eliminated: the post-Phase-2 pass is skipped when subdivision immediately deletes it, the post-texture pass is skipped when simplify/weld/smooth recompute normals anyway; (4) buildField row-cull — skips AABB rows farther from the branch segment than a conservative influence margin (max radius ×1.15 + 2× global smin k + dilation + 2 voxels); marched surface verified identical, ~half the rows skipped; (5) findBridge brute-force O(main×stray) nearest-pair replaced with an exact uniform-grid shell search — kills multi-second stalls on connectivity-repair seeds; (6) analyzePrintability no longer re-runs the full sealed-cavity BFS for hollow-fill (buildField already ran it with fill=true; result is 0 by construction); (7) detectSealedCavities BFS closures inlined (millions of arrow-fn allocations removed); (8) findOuterHullVertices hypot→sqrt; (9) subdivideMidpoint final level copies to an exact-size buffer instead of retaining the ~25%-oversized allocation.' },
   { v: 'v1.32.79', date: '2026-07-02', n: 'Major performance pass — identical output, ~5× faster full rebuild at default settings, verified stage-by-stage against the previous implementation in a Node harness (SHA-256 comparison of field/position/index buffers). (1) fastMergeVertices replaces three\'s mergeVertices at both call sites: same algorithm (quantized-tuple merge, first-seen wins) but an open-addressed integer hash instead of a JS string key per referenced vertex — the simplify weld over the 64×-subdivided mesh drops from ~38s to ~5s (7.7×), the post-MC weld 3.5×. (2) subdivideMidpoint edge dedup switched from a numeric-keyed Map to a typed-array open-addressed table — 2× (6.8s → 3.3s at Extreme detail). (3) buildField: per-branch segment invariants hoisted out of the per-voxel loop with capsule SDF + smooth-min inlined (bit-identical operand order). (4) marchingCubes accumulates into Float32Array chunks instead of a multi-million-element JS number array (same values, far less GC). (5) scheduleRegen: the 64³ fast preview now fires only during a drag burst — a single click (checkbox, dropdown, dice) no longer runs the whole pipeline twice. (6) The 64³ drag preview is now "lite": subdivision capped at 1 level, simplify/shell-cleanup/printability-auto-fix deferred to the settle pass — the final settled mesh is unchanged. (7) colorizeMesh spatial hash uses packed-integer cell keys.' },
